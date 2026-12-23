@@ -1,0 +1,29 @@
+{
+  "name": "status-monitor",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Monitor de disponibilidad para servicios web, desplegable como Cloudflare Worker",
+  "main": "src/index.js",
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "test": "node --test",
+    "deploy:check": "wrangler deploy --dry-run"
+  },
+  "keywords": [
+    "cloudflare-workers",
+    "status-page",
+    "monitoring",
+    "uptime",
+    "kv",
+    "observability"
+  ],
+  "author": "Parroteer",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "devDependencies": {
+    "wrangler": "^4.176.2"
+  }
+}

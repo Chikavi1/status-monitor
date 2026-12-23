@@ -1,0 +1,26 @@
+name = "status-monitor"
+main = "src/index.js"
+compatibility_date = "2026-12-21"
+compatibility_flags = ["global_fetch_strictly_public"]
+
+[[kv_namespaces]]
+binding = "STATUS_KV"
+id = "ea3016c2e11642f5860ddcf2942876ca"
+
+[triggers]
+crons = ["*/5 * * * *"]
+
+[observability]
+enabled = true
+redact_query_string = true
+
+[observability.logs]
+enabled = true
+head_sampling_rate = 1
+persist = true
+
+[observability.traces]
+enabled = true
+head_sampling_rate = 0.01
+persist = true
+
