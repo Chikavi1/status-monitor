@@ -1,39 +1,13 @@
+import config from "./config.js";
+import { validateConfig } from "./config-validation.js";
 
-const COMPANY_NAME = "";
-
-const MONITORS = [
-  {
-    id: "finance",
-    name: "Finai",
-    description: "Financial services API",
-    url: "https://finai-api.parroteer.app/health"
-  },
-  {
-    id: "monitor",
-    name: "Monitor",
-    description: "Monitor Infrastructure ",
-    url: "https://logs.parroteer.app/"
-  },
-  {
-    id: "backups",
-    name: "Backups",
-    description: "Backups API",
-    url: "https://backup.parroteer.app/"
-  },
-  {
-    id: "vault",
-    name: "Vault",
-    description: "Vault API",
-    url: "https://vault.parroteer.app/"
-  }
-];
-
-
+const CONFIG = validateConfig(structuredClone(config));
+const MONITORS = CONFIG.monitors.filter(monitor => monitor.enabled !== false);
 const MONITOR_CONFIG_VERSION = JSON.stringify({
   fetchRouting: "global_fetch_strictly_public",
   monitors: MONITORS.map(({ id, name, description, url }) => [id, name, description, url])
 });
-const TIMEOUT = 5000;
+const TIMEOUT = CONFIG.monitoring.timeoutMs;
 const KV_KEY = "status:latest";
 const HISTORY_KEY = "status:history";
 const HISTORY_BUCKET_MS = 8 * 60 * 60 * 1000;
@@ -414,13 +388,28 @@ function jsonResponse(data, status = 200) {
   });
 }
 
-const HTML = `<!DOCTYPE html>
-  <html lang="es">
+function escapeHtml(value) {
+  return value.replace(/[&<>"']/g, character => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+  })[character]);
+}
+
+export function renderPage(settings) {
+  const { site, monitoring } = validateConfig(settings);
+  const logo = site.logoUrl
+    ? `<img class="brand-logo" src="${escapeHtml(site.logoUrl)}" alt="">`
+    : "";
+  const favicon = site.faviconUrl
+    ? `<link rel="icon" href="${escapeHtml(site.faviconUrl)}">`
+    : "";
+  return `<!DOCTYPE html>
+  <html lang="es" data-theme="${site.theme}">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#f5f6f7">
-  <title>Estado del sistema</title>
+  <title>${escapeHtml(site.title)}</title>
+  ${favicon}
 <style>
 :root {
     color-scheme: light;
@@ -429,9 +418,38 @@ const HTML = `<!DOCTYPE html>
     --border: #e6e8eb;
     --text: #20242b;
     --muted: #727985;
-    --green: #18794e;
-    --red: #b93838;
-    --orange: #b45309;
+    --green-base: ${site.colors.operational};
+    --red-base: ${site.colors.outage};
+    --orange-base: ${site.colors.degraded};
+    --green: var(--green-base);
+    --red: var(--red-base);
+    --orange: var(--orange-base);
+}
+
+:root[data-theme="dark"] {
+    color-scheme: dark;
+    --page: #15181d;
+    --surface: #20242b;
+    --border: #3a404a;
+    --text: #f0f2f5;
+    --muted: #b1b8c2;
+    --green: color-mix(in srgb, var(--green-base), white 45%);
+    --red: color-mix(in srgb, var(--red-base), white 45%);
+    --orange: color-mix(in srgb, var(--orange-base), white 45%);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root[data-theme="auto"] {
+    color-scheme: dark;
+    --page: #15181d;
+    --surface: #20242b;
+    --border: #3a404a;
+    --text: #f0f2f5;
+    --muted: #b1b8c2;
+    --green: color-mix(in srgb, var(--green-base), white 45%);
+    --red: color-mix(in srgb, var(--red-base), white 45%);
+    --orange: color-mix(in srgb, var(--orange-base), white 45%);
+  }
 }
 
 * { box-sizing: border-box; }
@@ -461,10 +479,19 @@ header {
 }
 
 .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
     margin: 0;
     font-size: 14px;
     font-weight: 650;
     letter-spacing: -.2px;
+}
+
+.brand-logo {
+    max-width: 120px;
+    max-height: 36px;
+    object-fit: contain;
 }
 
 .hero {
@@ -553,8 +580,8 @@ header {
   .table-head {
     min-height: 38px;
     padding: 0 24px;
-    background: #fafbfc;
-    color: #777e88;
+    background: var(--page);
+    color: var(--muted);
     font-size: 10px;
     font-weight: 600;
     letter-spacing: .35px;
@@ -582,7 +609,7 @@ header {
 
 .service {
   padding: 18px 24px 16px;
-  border-top: 1px solid #eff0f2;
+  border-top: 1px solid var(--border);
 }
 
 .service-info { min-width: 0; }
@@ -632,9 +659,9 @@ header {
   background: #e7e9ed;
 }
 
-.check-bar.operational { background: #20ad68; }
-.check-bar.degraded { background: #e58a1f; }
-.check-bar.down { background: #df5b58; }
+.check-bar.operational { background: var(--green); }
+.check-bar.degraded { background: var(--orange); }
+.check-bar.down { background: var(--red); }
 
 .history-scale {
   margin-top: 5px;
@@ -663,17 +690,17 @@ header {
     height: 7px;
     flex: 0 0 auto;
     border-radius: 50%;
-    background: #20ad68;
+    background: var(--green);
     content: "";
 }
 
 .status.operational { color: var(--green); }
 .status.down { color: var(--red); }
-.status.down::before { background: #df5b58; }
+.status.down::before { background: var(--red); }
 .status.outage { color: var(--red); }
-.status.outage::before { background: #df5b58; }
+.status.outage::before { background: var(--red); }
 .status.degraded { color: var(--orange); }
-.status.degraded::before { background: #e58a1f; }
+.status.degraded::before { background: var(--orange); }
 .status.unknown { color: var(--muted); }
 .status.unknown::before { background: #a4a9b0; }
 
@@ -695,6 +722,13 @@ footer {
   font-size: 14px;
   font-weight: 700;
   text-align: center;
+}
+
+body[data-show-descriptions="false"] .service-description,
+body[data-show-latency="false"] .latency,
+body[data-show-history="false"] .service-history,
+body[data-show-history="false"] .panel-heading p {
+  display: none;
 }
 
   @media (max-width: 600px) {
@@ -731,11 +765,11 @@ footer {
   }
 </style>
 </head>
-<body>
+<body data-show-descriptions="${site.showDescriptions}" data-show-latency="${site.showLatency}" data-show-history="${site.showHistory}">
 <div class="container">
 
 <header>
-  <h1 class="brand">Estado del sistema</h1>
+  <h1 class="brand">${logo}<span>${escapeHtml(site.title)}</span></h1>
 </header>
 
 <section class="hero" id="hero" aria-live="polite">
@@ -762,8 +796,8 @@ footer {
 
 <footer>
   <div id="footerTime">Esperando la primera revisión…</div>
-  <div>Actualización automática cada 30 segundos</div>
-  <div class="footer-brand">${COMPANY_NAME}</div>
+  <div>Actualización automática cada ${monitoring.refreshMs / 1000} segundos</div>
+  <div class="footer-brand">${escapeHtml(site.companyName)}</div>
 </footer>
 
 </div>
@@ -928,7 +962,7 @@ function render(data) {
 
 let isLoading = false;
 let hasLoadedStatus = false;
-let needsEntryCheck = true;
+let needsEntryCheck = ${monitoring.liveCheckOnEntry};
 let liveStatus = null;
 
 async function loadStatus() {
@@ -981,10 +1015,16 @@ async function loadStatus() {
 }
 
 loadStatus();
-setInterval(loadStatus, 30000);
+setInterval(loadStatus, ${monitoring.refreshMs});
 </script>
 </body>
 </html>`;
+}
+
+const HTML = renderPage(CONFIG);
+const IMAGE_ORIGINS = [...new Set(
+  [CONFIG.site.logoUrl, CONFIG.site.faviconUrl].filter(Boolean).map(url => new URL(url).origin)
+)];
 
 export default {
   async fetch(request, env, ctx) {
@@ -1008,7 +1048,7 @@ export default {
         headers: {
           "Content-Type": "text/html; charset=UTF-8",
           "Cache-Control": "no-store",
-          "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+          "Content-Security-Policy": `default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:${IMAGE_ORIGINS.map(origin => ` ${origin}`).join("")}; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`,
           "Cross-Origin-Opener-Policy": "same-origin",
           ...SECURITY_HEADERS
         }

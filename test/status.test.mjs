@@ -1,13 +1,40 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
 import test from "node:test";
+import config from "../src/config.js";
+import exampleConfig from "../src/config.example.js";
+import { validateConfig } from "../src/config-validation.js";
 
-const source = await readFile(new URL("../src/index.js", import.meta.url), "utf8");
-const { default: worker } = await import(
-  `data:text/javascript;base64,${Buffer.from(source).toString("base64")}`
-);
+const fixture = {
+  site: {
+    title: "Estado del sistema",
+    companyName: "",
+    logoUrl: "",
+    faviconUrl: "",
+    theme: "light",
+    colors: { operational: "#18794e", degraded: "#b45309", outage: "#b93838" },
+    showDescriptions: true,
+    showLatency: true,
+    showHistory: true
+  },
+  monitoring: { timeoutMs: 5000, refreshMs: 30000, liveCheckOnEntry: true },
+  monitors: [
+    { id: "finance", name: "Finance", description: "Finance API", url: "https://finance.example/health" },
+    { id: "monitor", name: "Monitor", description: "Monitor API", url: "https://monitor.example/" },
+    { id: "backups", name: "Backups", description: "Backups API", url: "https://backups.example/" },
+    { id: "vault", name: "Vault", description: "Vault API", url: "https://vault.example/" }
+  ]
+};
+const originalConfig = structuredClone(config);
+let worker;
+let renderPage;
+try {
+  Object.assign(config, structuredClone(fixture));
+  ({ default: worker, renderPage } = await import("../src/index.js"));
+} finally {
+  Object.assign(config, originalConfig);
+}
 
-function setup(t, initial = {}) {
+function setup(t, initial = {}, handler = worker) {
   const originalFetch = globalThis.fetch;
   const originalCaches = globalThis.caches;
   t.after(() => {
@@ -56,11 +83,11 @@ function setup(t, initial = {}) {
     await Promise.all(pending.splice(0));
   }
   async function cron() {
-    await worker.scheduled({}, { STATUS_KV: kv }, ctx);
+    await handler.scheduled({}, { STATUS_KV: kv }, ctx);
     await flush();
   }
   async function request(path = "/api/status") {
-    const response = await worker.fetch(
+    const response = await handler.fetch(
       new Request(`https://status.example${path}`), { STATUS_KV: kv }, ctx
     );
     await flush();
@@ -68,6 +95,83 @@ function setup(t, initial = {}) {
   }
   return { values, cacheValues, calls, failures, outcomes, cron, request };
 }
+
+test("configuration validation rejects invalid monitors and presentation settings", () => {
+  assert.doesNotThrow(() => validateConfig(config));
+  assert.doesNotThrow(() => validateConfig(exampleConfig));
+  const invalid = structuredClone(fixture);
+  invalid.monitors[1].id = invalid.monitors[0].id;
+  assert.throws(() => validateConfig(invalid), /id único/);
+
+  invalid.monitors[1].id = "monitor";
+  invalid.monitors[0].url = "http://example.com/health";
+  assert.throws(() => validateConfig(invalid), /URL HTTPS/);
+
+  invalid.monitors[0].url = "https://example.com/health";
+  invalid.site.colors.operational = "red; background: red";
+  assert.throws(() => validateConfig(invalid), /hexadecimal/);
+
+  invalid.site.colors.operational = "#123456";
+  invalid.monitoring.refreshMs = 0;
+  assert.throws(() => validateConfig(invalid), /refreshMs/);
+});
+
+test("page customization is escaped and reflected in the rendered page", async () => {
+  const settings = structuredClone(fixture);
+  settings.site.title = '<script>alert("x")</script>';
+  settings.site.companyName = "Empresa & socios";
+  settings.site.logoUrl = 'https://assets.example/logo.svg?name="logo"';
+  settings.site.faviconUrl = "https://assets.example/favicon.ico";
+  settings.site.theme = "auto";
+  settings.site.colors.operational = "#123456";
+  settings.site.showHistory = false;
+  settings.monitoring.liveCheckOnEntry = false;
+  settings.monitoring.refreshMs = 15000;
+  const html = renderPage(settings);
+  assert.match(html, /&lt;script&gt;alert\(&quot;x&quot;\)&lt;\/script&gt;/);
+  assert.doesNotMatch(html, /<script>alert/);
+  assert.match(html, /Empresa &amp; socios/);
+  assert.match(html, /name=&quot;logo&quot;/);
+  assert.match(html, /data-theme="auto"/);
+  assert.match(html, /--green-base: #123456/);
+  assert.match(html, /data-show-history="false"/);
+  assert.match(html, /let needsEntryCheck = false/);
+  assert.match(html, /setInterval\(loadStatus, 15000\)/);
+});
+
+test("configured disabled monitors are not checked and image origins are allowed", async t => {
+  const original = { site: config.site, monitoring: config.monitoring, monitors: config.monitors };
+  let customizedWorker;
+  try {
+    config.site = { ...fixture.site, logoUrl: "https://assets.example/logo.svg" };
+    config.monitoring = { ...fixture.monitoring, timeoutMs: 20 };
+    config.monitors = fixture.monitors.map((monitor, index) =>
+      index === 1 ? { ...monitor, enabled: false } : monitor
+    );
+    ({ default: customizedWorker } = await import("../src/index.js?custom-config"));
+  } finally {
+    Object.assign(config, original);
+  }
+  const app = setup(t, {}, customizedWorker);
+  app.outcomes.set("finance.example", ({ signal }) => new Promise((resolve, reject) => {
+    const guard = setTimeout(() => reject(new Error("timeout signal did not fire")), 1000);
+    signal.addEventListener("abort", () => {
+      clearTimeout(guard);
+      reject(signal.reason);
+    }, { once: true });
+  }));
+  await app.cron();
+  assert.equal(app.calls.checks, 3);
+  assert.equal(app.values.get("status:latest").services[0].status, "unknown");
+  assert.equal(app.values.get("status:latest").services[0].error, "Request timeout");
+  assert.equal((await app.request()).body.services.length, 3);
+
+  const response = await customizedWorker.fetch(
+    new Request("https://status.example/"), {}, { waitUntil() {} }
+  );
+  assert.match(response.headers.get("Content-Security-Policy"), /img-src 'self' data: https:\/\/assets\.example;/);
+  assert.match(await response.text(), /https:\/\/assets\.example\/logo\.svg/);
+});
 
 test("cron avoids duplicate writes and public requests use the cache", async t => {
   const app = setup(t);
@@ -102,8 +206,8 @@ test("visitor check returns live results without writing or changing the shared 
   await app.cron();
   await app.request();
   const saved = structuredClone(app.values.get("status:latest"));
-  app.outcomes.set("finai-api.parroteer.app", 503);
-  app.outcomes.set("logs.parroteer.app", new DOMException("timeout", "TimeoutError"));
+  app.outcomes.set("finance.example", 503);
+  app.outcomes.set("monitor.example", new DOMException("timeout", "TimeoutError"));
 
   const live = await app.request("/api/status?check=1");
   assert.equal(live.statusCode, 200);
@@ -133,8 +237,8 @@ test("visitor check works when KV cannot provide history", async t => {
 test("HTTP failures, timeouts and recovery update only relevant statuses", async t => {
   const app = setup(t);
   await app.cron();
-  app.outcomes.set("finai-api.parroteer.app", 503);
-  app.outcomes.set("logs.parroteer.app", new DOMException("timeout", "TimeoutError"));
+  app.outcomes.set("finance.example", 503);
+  app.outcomes.set("monitor.example", new DOMException("timeout", "TimeoutError"));
   await app.cron();
   assert.equal(app.calls.writes, 2);
 
@@ -159,7 +263,7 @@ test("HTTP failures, timeouts and recovery update only relevant statuses", async
 
 test("checks run concurrently and a slow service times out after five seconds", async t => {
   const app = setup(t);
-  app.outcomes.set("finai-api.parroteer.app", ({ signal }) => new Promise((resolve, reject) => {
+  app.outcomes.set("finance.example", ({ signal }) => new Promise((resolve, reject) => {
     const guard = setTimeout(() => reject(new Error("timeout signal did not fire")), 7000);
     signal.addEventListener("abort", () => {
       clearTimeout(guard);
@@ -222,8 +326,8 @@ test("orphaned legacy history is retained when the status key is missing", async
 test("all-unknown checks do not create empty hourly samples", async t => {
   const app = setup(t);
   for (const host of [
-    "finai-api.parroteer.app", "logs.parroteer.app",
-    "backup.parroteer.app", "vault.parroteer.app"
+    "finance.example", "monitor.example",
+    "backups.example", "vault.example"
   ]) app.outcomes.set(host, new Error("network unavailable"));
   await app.cron();
   await app.cron();
@@ -236,7 +340,7 @@ test("KV failures preserve the previous result and are not hidden", async t => {
   await app.cron();
   const saved = structuredClone(app.values.get("status:latest"));
   app.failures.write = true;
-  app.outcomes.set("finai-api.parroteer.app", 503);
+  app.outcomes.set("finance.example", 503);
   await assert.rejects(app.cron(), /KV write failed/);
   assert.deepEqual(app.values.get("status:latest"), saved);
 
