@@ -1,41 +1,25 @@
-# Política de seguridad
+# Security Policy
 
-## Versiones compatibles
+## Supported versions
 
-Solo se mantiene activamente la rama principal y la última versión publicada.
+Only the main branch and latest release are actively maintained.
 
-## Reportar una vulnerabilidad
+## Reporting a vulnerability
 
-No publiques vulnerabilidades en issues públicos.
+Please do not report vulnerabilities in public issues. Use GitHub's private vulnerability reporting if available, or contact the maintainers privately through an agreed channel.
 
-Envía el reporte por una vía privada acordada con los mantenedores del proyecto. Incluye:
+Include the impact, minimal reproduction steps, affected versions or commits, and any relevant logs or screenshots without secrets. The maintainers will assess the report and coordinate disclosure.
 
-- descripción del problema y su impacto;
-- pasos mínimos para reproducirlo;
-- versiones o commits afectados;
-- logs o capturas que no contengan secretos;
-- una idea razonable de mitigación, si existe.
+## Scope
 
-Los mantenedores reconocerán el reporte, evaluarán el impacto y acordarán una fecha de divulgación antes de publicar detalles.
+Areas of particular interest include exposure of credentials or internal data, abuse of `/api/status?check=1`, malicious URLs or responses, KV corruption, cache-control bypasses, misleading operational status, and unsafe scripts or HTML.
 
-## Alcance
+Documented eventual consistency in Workers KV and Cache API is not itself a vulnerability.
 
-El proyecto puede estar expuesto públicamente y contiene llamadas HTTP salientes. Son de especial interés:
+## Deployment practices
 
-- exposición de secretos o datos internos;
-- abuso del endpoint `/api/status?check=1`;
-- uso de URLs o respuestas maliciosas;
-- corrupción o contaminación de KV;
-- evasión de controles de caché;
-- información incorrecta que afecte decisiones operativas;
-- introducción de scripts o HTML no seguro en la página.
-
-No se considera vulnerabilidad el comportamiento documentado de consistencia eventual de KV o Cache API.
-
-## Buenas prácticas de despliegue
-
-- Usa credenciales propias y namespaces KV aislados.
-- Protege el Worker con WAF y límites de frecuencia según el entorno.
-- Mantén los monitores en HTTPS.
-- No habilites secretos en variables públicas.
-- Revisa periódicamente la configuración y los logs.
+- Use your own credentials and isolated KV namespaces.
+- Apply appropriate WAF and rate-limiting controls.
+- Use HTTPS for monitored endpoints.
+- Keep secrets out of public variables, source files, and URLs.
+- Review configuration and logs regularly.

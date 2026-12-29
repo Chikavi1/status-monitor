@@ -1,46 +1,25 @@
-# Contribuir
+# Contributing
 
-Gracias por ayudar a mejorar Status Monitor.
+Thank you for helping improve Status Monitor.
 
-## Antes de empezar
+## Setup
 
-- Usa Node.js 22.19.0 o posterior.
-- Instala dependencias con `npm ci`.
-- Ejecuta `npm test` antes de enviar cambios.
-- Ejecuta `npm run deploy:check` con una cuenta local configurada antes de cambiar la configuración de Cloudflare.
-
-## Flujo recomendado
-
-1. Crea una rama descriptiva desde `master`.
-2. Mantén los cambios pequeños y enfocados.
-3. Añade o actualiza pruebas para cambios de comportamiento.
-4. Ejecuta las pruebas y registra los resultados.
-5. Describe el problema, la solución y el impacto operativo en el Pull Request.
-
-## Convenciones
-
-- JavaScript moderno compatible con el runtime de Workers.
-- Sin módulos ni tipos Node dentro de `src/` salvo que estén habilitados explícitamente.
-- Mantén los nombres públicos de servicios, estados y claves KV compatibles.
-- Usa logs JSON estructurados con nombres de evento claros.
-- No incluyas secretos, IDs personales o contenido sensible en fixtures o logs.
-- Documenta cambios de API, configuración o limitaciones conocidas.
-
-## Pruebas
+Use Node.js 22.19.0 or later. Follow the [quick start](README.md#quick-start) to install dependencies and copy the example configuration files. Use your own test services and Cloudflare resources; never use another person's namespace without permission.
 
 ```bash
 npm test
+npm run deploy:check
 ```
 
-Cuando añadas una prueba, reproduce el comportamiento en `test/status.test.mjs` y usa mocks locales para evitar dependencias externas.
+The second command is a local dry run, not a deployment. It does not validate remote resource access.
 
-## Configuración
+## Changes
 
-No publiques:
+- Keep changes focused and add tests for behavior changes.
+- Preserve the public API, status names, and KV keys unless a compatible migration is documented.
+- Use modern JavaScript supported by the Workers runtime and structured JSON logs.
+- Use local mocks in tests instead of real external services.
+- Document configuration, operational, and API changes.
+- Do not commit credentials, personal resource IDs, private configuration, or sensitive logs. Only commit the example configuration files.
 
-- IDs reales de KV ajenos a tu entorno.
-- tokens de Cloudflare.
-- variables privadas.
-- datos internos obtenidos de endpoints monitoreados.
-
-Usa namespaces de prueba y credenciales locales antes de desplegar.
+Before opening a pull request, run the relevant tests and describe the problem, solution, and operational impact.
