@@ -51,17 +51,10 @@ Automated tests intercept outbound traffic, including the packaged Worker test.
 `src/config.js`, `wrangler.toml` and `.dev.vars` are ignored installation files.
 Never commit credentials, real resource IDs, data exports or private configuration.
 
-### Clean D1 base versus an existing KV installation
+### D1 initialization
 
-**`schema.sql` is the versioned fresh-install schema, not a KV migration.**
-New projects start directly with `STATUS_DB`; there is no KV runtime fallback,
-automatic import, or automatic schema initialization.
-
-Do not run a production cutover as though it were a new installation.
-Keep installation-specific import tools, backups and legacy rollback code outside
-Git. Import into a separate empty D1, validate it locally first, stop the old
-scheduled writer before switching, and retain KV unchanged during validation.
-Never force an import into a populated database or delete KV to make it work.
+`schema.sql` is the versioned fresh-install schema. Initialize `STATUS_DB`
+explicitly for both local development and a new remote database.
 
 ## How it works
 
@@ -98,7 +91,6 @@ two minutes; work is resumed by a later cron, not a permanent timer.
 Read failures do not create incidents or mark all services DOWN. An unavailable
 database prevents safe coordinated checks; the cycle fails visibly and the
 independent watchdog stops receiving success signals. Pending messages survive.
-Do not run old KV and new D1 schedulers concurrently: their locks are independent.
 
 ## Configuration
 
@@ -416,18 +408,15 @@ The dry run verifies packaging, not remote IDs, account quotas or production CPU
 - Roll back only to a version compatible with the current schema.
 - Coordinate scheduler changes and in-flight work; never activate two independent
   notification writers.
-- Keep pending events, D1 and any retained legacy KV intact.
+- Keep pending events and D1 data intact.
 - A Worker code rollback **does not restore databases, bindings or their data**.
-- Returning to a legacy KV version requires the installation's private runbook:
-  frozen KV cannot reproduce the D1-era history automatically.
 
 See [Cloudflare rollback limitations](https://developers.cloudflare.com/workers/versions-and-deployments/rollbacks/).
 
 ### Manual production checklist
 
 - [ ] Confirm intended account, Free plan headroom, real D1 ID and no remote dev bindings.
-- [ ] For an existing installation: backup, locally validate import and stop the old writer.
-- [ ] Verify `schema.sql` is bootstrap only; no private import/export/config files staged.
+- [ ] Verify `schema.sql` is for fresh installations and private data/configuration is not staged.
 - [ ] Test real readiness semantics; do not mistake login/homepage 200 for healthy dependencies.
 - [ ] Test transient failure, confirmed DOWN, unchanged DOWN, recovery and relapse.
 - [ ] Verify one transition/event under simultaneous invocations.
@@ -436,14 +425,14 @@ See [Cloudflare rollback limitations](https://developers.cloudflare.com/workers/
 - [ ] Verify dashboard visits produce zero health requests and stale data becomes UNKNOWN.
 - [ ] Test independent supervision by deliberately stopping a controlled test scheduler.
 - [ ] Measure production CPU p95/p99, D1 rows, logs and account-wide usage before expanding.
-- [ ] Rehearse rollback and retain both data stores during the validation window.
+- [ ] Rehearse rollback and retain D1 data during the validation window.
 
-## Observability and cost comparison
+## Observability and cost
 
 Structured `monitoring_metrics` and `request_metrics` include invocation type,
 HTTP subrequests, checks, confirmations, notification attempts/errors/retries,
 D1 calls/statements, actual D1 `rows_read`/`rows_written`, D1 retries/duration,
-remaining KV operations (zero), errors and wall time. Scheduled logs include a run ID.
+errors and wall time. Scheduled logs include a run ID.
 
 **CPU is not wall time.** Workers does not expose a trustworthy per-invocation CPU
 stopwatch to this code: `cpuMs` is intentionally null and points to Workers
@@ -454,23 +443,21 @@ Keep account-wide daily quota alerts; other projects share Free allowances.
 
 Example: four services, all configured every minute, no visitors/incidents:
 
-| Metric/day | Previous five-minute KV implementation | New D1 implementation |
-|---|---:|---:|
-| Cron invocations | 288 | 1,440 |
-| Base health HTTP requests | 1,152 | 5,760 |
-| Health HTTP per dashboard visit | 4 | 0 |
-| KV cron reads | About 288 | 0 |
-| Stable KV writes | About 24 | 0 |
-| D1 state/coordination writes | 0 | About 10,080 |
-| D1 hourly bucket writes | 0 | About 96, plus new-row/index overhead |
-| Watchdog pings, if configured | 0 | 1,440 |
+| Metric/day | Estimate |
+|---|---:|
+| Cron invocations | 1,440 |
+| Base health HTTP requests | 5,760 |
+| Health HTTP per dashboard visit | 0 |
+| D1 state/coordination writes | About 10,080 |
+| D1 hourly bucket writes | About 96, plus new-row/index overhead |
+| Watchdog pings, if configured | 1,440 |
 
-The stable D1 estimate is `R × (N + 3) + 24 × N`, where `R=86400/intervalSeconds`.
+For this one-minute example, the stable D1 estimate is
+`R × (N + 3) + 24 × N`, where `R=1,440` cron invocations and `N=4` services.
 Initial inserts, transition indexes, incidents, deliveries and retention deletes
 add writes. Public cache misses add D1 reads; hourly history caching avoids
-reading all 360 historical rows on every refresh. More monitoring does not
-magically consume less: savings come from eliminating visitor checks and
-using lower frequencies for secondary services.
+reading all 360 historical rows on every refresh. Dashboard visits do not
+trigger health checks, and secondary services can use lower check frequencies.
 
 Workers Free currently provides 100,000 invocations/day, 10 ms CPU/invocation
 and 50 external subrequests/invocation. D1 Free provides 5 million rows read and
