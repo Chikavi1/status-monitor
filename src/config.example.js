@@ -19,6 +19,11 @@ const config = {
     refreshMs: 30000,
     liveCheckOnEntry: true
   },
+  notifications: {
+    enabled: false,
+    url: "",
+    message: "ALERTA: {{monitor.name}} cambio de {{previousStatus}} a {{monitor.status}}. URL: {{monitor.url}}"
+  },
   monitors: [
     {
       id: "api",

@@ -229,11 +229,85 @@ async function saveStatusIfChanged(env, previous, services, checkedAt) {
   return true;
 }
 
+function renderNotificationMessage(template, service, previousStatus) {
+  const values = {
+    previousStatus,
+    "monitor.id": service.id,
+    "monitor.name": service.name,
+    "monitor.description": service.description,
+    "monitor.url": MONITORS.find(monitor => monitor.id === service.id).url,
+    "monitor.status": service.status,
+    "monitor.httpStatus": service.httpStatus ?? "N/D",
+    "monitor.responseTime": service.responseTime ?? "N/D",
+    "monitor.error": service.error || "N/D",
+    "monitor.lastChecked": service.lastChecked || "N/D"
+  };
+  return template.replace(/{{\s*([^{}]+?)\s*}}/g, (_, variable) => values[variable] ?? "");
+}
+
+async function notifyStatusChanges(env, previous, services) {
+  const settings = CONFIG.notifications;
+  if (!settings?.enabled || previous?.configVersion !== MONITOR_CONFIG_VERSION) return;
+
+  const changedServices = services.flatMap(service => {
+    const prior = previous.services.find(item => item.id === service.id);
+    return prior && prior.status !== service.status
+      ? [{ service, previousStatus: prior.status }]
+      : [];
+  });
+  if (!changedServices.length) return;
+
+  const token = env.token_notification_service;
+  if (!token) throw new Error("Missing token_notification_service secret");
+
+  await Promise.all(changedServices.map(async ({ service, previousStatus }) => {
+    let response;
+    try {
+      response = await fetch(settings.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({
+          message: renderNotificationMessage(settings.message, service, previousStatus)
+        })
+      });
+    } catch (error) {
+      logEvent("error", "notification_failed", {
+        serviceId: service.id,
+        message: String(error?.message || error)
+      });
+      throw error;
+    }
+    if (!response.ok) {
+      logEvent("error", "notification_failed", {
+        serviceId: service.id,
+        httpStatus: response.status
+      });
+      if (response.body) await response.body.cancel();
+      throw new Error(`Notification service returned HTTP ${response.status}`);
+    }
+    if (response.body) {
+      try {
+        await response.body.cancel();
+      } catch (error) {
+        logEvent("error", "notification_response_cancel_failed", {
+          serviceId: service.id,
+          message: String(error?.message || error)
+        });
+      }
+    }
+    logEvent("log", "notification_sent", { serviceId: service.id });
+  }));
+}
+
 async function refreshStatus(env) {
   try {
     const previous = await getPreviousStatus(env);
     const services = await checkAllServices(previous);
     await saveStatusIfChanged(env, previous, services, Date.now());
+    await notifyStatusChanges(env, previous, services);
   } catch (error) {
     logEvent("error", "monitoring_failed", { message: String(error?.message || error) });
     throw error;

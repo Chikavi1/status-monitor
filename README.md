@@ -13,10 +13,11 @@ A lightweight status page for HTTP services, deployed on Cloudflare Workers. It 
 - Responsive page with configurable branding, colors, and light or dark themes.
 - Thirty-day history, grouped into eight-hour intervals.
 - Optional live check when a visitor opens the page.
+- Optional Telegram relay notifications for monitor status transitions.
 - Structured logs, Workers observability, and a public JSON API.
 - No application runtime dependencies.
 
-The interface text is currently in Spanish. Telegram notifications are not yet implemented.
+The interface text is currently in Spanish.
 
 ## Requirements
 
@@ -32,11 +33,13 @@ From a fresh clone:
 npm ci
 cp src/config.example.js src/config.js
 cp wrangler.example.toml wrangler.toml
+cp .dev.vars.example .dev.vars
 ```
 
 1. Edit `src/config.js`: replace the example URL with your own public HTTPS health endpoint and customize the page.
 2. Edit `wrangler.toml`: choose a Worker name. For local development, the example KV ID is only a placeholder; before deployment, replace it with your own namespace ID as described below.
-3. Run:
+3. If using notifications, set the notification service token in `.dev.vars` and configure `notifications` in `src/config.js`. Do not commit `.dev.vars`.
+4. Run:
 
 ```bash
 npm test
@@ -45,7 +48,7 @@ npm run dev
 
 Open the address printed by Wrangler, normally `http://localhost:8787/`. Wrangler uses local KV by default during local development. Scheduled checks do not run automatically in local development; see [Cloudflare's local cron testing documentation](https://developers.cloudflare.com/workers/configuration/cron-triggers/#test-cron-triggers-locally). Opening the page performs a live check by default.
 
-The two copied configuration files are ignored by Git. The example files are intended for version control and contain no real service URLs or resource IDs. Edits to either local file require a new deployment to affect the deployed Worker.
+The copied `src/config.js`, `wrangler.toml`, and `.dev.vars` files are ignored by Git. Only their example files belong in version control. Changes to the local JavaScript or Wrangler configuration require a new deployment; local `.dev.vars` values are not uploaded as production secrets.
 
 > Ignoring a file does not remove previously committed copies from Git history. Do not put credentials in configuration files or service URLs, even when they are ignored.
 
@@ -94,6 +97,122 @@ Check color contrast in both themes. Configuration is validated when the Worker 
 | `liveCheckOnEntry` | Whether the page performs a live check on entry. Default: `true`. |
 
 Disabling `liveCheckOnEntry` does **not** disable or protect `/api/status?check=1`. The browser refresh interval does not change the cron schedule, which is configured separately under `[triggers]` in `wrangler.toml`. Consider costs, the hourly history sampling, and the 75-minute staleness threshold before changing the schedule.
+
+### Telegram notifications
+
+#### Configure the relay and message
+
+The Worker calls your notification service, which handles Telegram delivery. A Telegram bot token and chat ID are not needed in this project. Configure the HTTPS relay URL and message template in your local `src/config.js`:
+
+```js
+notifications: {
+  enabled: true,
+  url: "https://your-notification-service.example/v1/alerts/telegram",
+  message: "{{monitor.name}}: {{previousStatus}} -> {{monitor.status}}\nURL: {{monitor.url}}\nHTTP: {{monitor.httpStatus}}"
+}
+```
+
+- `enabled`: set to `false` to disable notifications; disabled notifications do not require a token.
+- `url`: your notification service endpoint, not the Telegram Bot API.
+- `message`: a nonempty template shared by all monitors. Template values are substituted as plain text, without evaluating JavaScript.
+
+The Worker sends one `POST` per monitor transition with `Content-Type: application/json`, `Authorization: Bearer <token_notification_service>`, and this body:
+
+```json
+{ "message": "Example API: operational -> outage\nURL: https://example.com/health\nHTTP: 503" }
+```
+
+Supported variables:
+
+| Variable | Value |
+|---|---|
+| `{{previousStatus}}` | Previous status of this monitor. |
+| `{{monitor.id}}`, `{{monitor.name}}`, `{{monitor.description}}` | Configured monitor identity and description. |
+| `{{monitor.url}}` | Configured health-check URL. |
+| `{{monitor.status}}` | Current `operational`, `outage`, or `unknown` status. |
+| `{{monitor.httpStatus}}` | HTTP response code, or `N/D` if unavailable. |
+| `{{monitor.responseTime}}` | Check duration in milliseconds, or `N/D` if unavailable. |
+| `{{monitor.error}}` | Check error, or `N/D` when there is no error. |
+| `{{monitor.lastChecked}}` | Check timestamp in ISO format, or `N/D` if unavailable. |
+
+Unknown variable names fail configuration validation. Do not include secrets in monitor URLs, descriptions, or message templates: the rendered content is sent to the relay and Telegram.
+
+#### Configure local credentials
+
+From the `status-monitor` project directory, create `.dev.vars` if it does not already exist:
+
+```bash
+cp .dev.vars.example .dev.vars
+```
+
+Replace the placeholder locally:
+
+```dotenv
+token_notification_service="YOUR_TOKEN"
+```
+
+Set only the raw token, without a `Bearer` prefix. Do not add spaces around `=`: older Node versions can otherwise load the surrounding quotes as part of the credential; the CLI detects and rejects that format. The supported project runtime remains Node.js 22.19.0 or later.
+
+Do not commit `.dev.vars` or put a real token in `.dev.vars.example`. If Postman works, use the resolved value of its token variable, not the literal `{{token}}` text. Rotate credentials if they have been exposed.
+
+#### Send a real test message
+
+Run these commands from `status-monitor`, not from the notification service repository:
+
+```bash
+# Default message: "Test Luis."
+npm run test:telegram
+
+# Custom message:
+npm run test:telegram -- "Prueba personalizada"
+
+# Equivalent pnpm command (an optional -- separator is also supported):
+pnpm run test:telegram -- "Prueba personalizada"
+```
+
+This command makes a real outbound request using `notifications.url` and the token loaded from `.dev.vars`. Notifications must be enabled. It sends the supplied text literally: it does not render the configured template, run monitor checks, trigger the cron, or modify KV.
+
+An HTTP `2xx` response prints an acceptance message and exits successfully. Check Telegram separately to confirm delivery. Failures exit with a nonzero code and a readable error, without a stack trace; JSON error details from the relay are displayed with the configured token redacted. Requests time out after 10 seconds and redirects are rejected.
+
+| Symptom | Check |
+|---|---|
+| `Missing script: test:telegram` | Run the command from this project's root directory. |
+| `.dev.vars: not found` | Create the local credentials file in this project's root directory. |
+| Literal quotes in the token | Remove spaces around `=` in `.dev.vars`. |
+| HTTP `401` or `403` | Read the relay's error detail; verify the token, endpoint URL, and endpoint permissions. |
+| Connection error or timeout | Check the relay URL and network connectivity. |
+| Unsupported Node engine | Use Node.js 22.19.0 or later, also required by Wrangler. |
+
+#### Automatic alerts and production
+
+Only scheduled checks send automatic alerts. They compare each monitor against the stored snapshot:
+
+- The first run establishes a baseline without an alert. A monitor configuration change also resets the notification baseline.
+- Each status transition sends a separate message, including failures, `unknown` results, and recoveries.
+- Repeated identical statuses do not send another alert. A different HTTP code or error alone does not trigger an alert if the status stays the same.
+- Page visits and `/api/status?check=1` do not send alerts or update the shared baseline.
+
+The snapshot is saved before notifications are sent. Failed sends are logged and fail the scheduled task, but are not automatically retried on later unchanged checks. KV's eventual consistency and overlapping runs can also cause duplicate alerts; delivery is not exactly-once. Reliable retries and deduplication would require additional coordination or a queue.
+
+For production, configure the same token as a Worker secret, then deploy your configuration:
+
+```bash
+npx wrangler secret put token_notification_service
+npx wrangler deploy
+```
+
+Wrangler does not upload `.dev.vars` as production secrets. Check Workers Logs for `notification_sent`, `notification_failed`, and `monitoring_failed`. To test the complete automatic flow, use a controlled health endpoint: allow a scheduled baseline check, make the endpoint return an error for the next scheduled check, then restore it to verify the recovery message. Local cron testing is linked in [Quick start](#quick-start).
+
+#### Automated tests without sending messages
+
+```bash
+npm test
+
+# Focused CLI tests:
+node --test test/telegram-cli.test.mjs
+```
+
+The tests mock outbound requests and KV. They cover template substitution on status transitions and recovery, CLI argument handling, credential validation, error reporting, and token redaction without contacting the relay or Telegram.
 
 ## Deploy
 

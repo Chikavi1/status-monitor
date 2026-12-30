@@ -17,6 +17,11 @@ const fixture = {
     showHistory: true
   },
   monitoring: { timeoutMs: 5000, refreshMs: 30000, liveCheckOnEntry: true },
+  notifications: {
+    enabled: false,
+    url: "",
+    message: "ALERTA: {{monitor.name}} cambio de {{previousStatus}} a {{monitor.status}}"
+  },
   monitors: [
     { id: "finance", name: "Finance", description: "Finance API", url: "https://finance.example/health" },
     { id: "monitor", name: "Monitor", description: "Monitor API", url: "https://monitor.example/" },
@@ -44,7 +49,7 @@ function setup(t, initial = {}, handler = worker) {
 
   const values = new Map(Object.entries(initial));
   const cacheValues = new Map();
-  const calls = { reads: 0, writes: 0, checks: 0, signals: [] };
+  const calls = { reads: 0, writes: 0, checks: 0, notifications: [], signals: [] };
   const failures = { read: false, write: false };
   const outcomes = new Map();
   const kv = {
@@ -60,6 +65,10 @@ function setup(t, initial = {}, handler = worker) {
     }
   };
   globalThis.fetch = async (url, options) => {
+    if (new URL(url).pathname === "/v1/alerts/telegram") {
+      calls.notifications.push({ url: String(url), ...options });
+      return new Response(null, { status: 200 });
+    }
     calls.checks++;
     calls.signals.push(options.signal);
     const outcome = outcomes.get(new URL(url).hostname);
@@ -82,8 +91,8 @@ function setup(t, initial = {}, handler = worker) {
   async function flush() {
     await Promise.all(pending.splice(0));
   }
-  async function cron() {
-    await handler.scheduled({}, { STATUS_KV: kv }, ctx);
+  async function cron(env = {}) {
+    await handler.scheduled({}, { STATUS_KV: kv, ...env }, ctx);
     await flush();
   }
   async function request(path = "/api/status") {
@@ -114,6 +123,52 @@ test("configuration validation rejects invalid monitors and presentation setting
   invalid.site.colors.operational = "#123456";
   invalid.monitoring.refreshMs = 0;
   assert.throws(() => validateConfig(invalid), /refreshMs/);
+
+  invalid.monitoring.refreshMs = 30000;
+  invalid.notifications = {
+    enabled: true,
+    url: "https://notify.example/telegram",
+    message: "{{monitor.unknown}}"
+  };
+  assert.throws(() => validateConfig(invalid), /Variable de notificación/);
+});
+
+test("Telegram relay notifies monitor status transitions with configured template", async t => {
+  const originalConfig = structuredClone(config);
+  let notifyingWorker;
+  try {
+    Object.assign(config, structuredClone(fixture));
+    config.notifications = {
+      enabled: true,
+      url: "https://notify.example/v1/alerts/telegram",
+      message: "{{monitor.name}}: {{previousStatus}} -> {{monitor.status}} ({{monitor.httpStatus}})"
+    };
+    ({ default: notifyingWorker } = await import("../src/index.js?notifications"));
+  } finally {
+    Object.assign(config, originalConfig);
+  }
+
+  const app = setup(t, {}, notifyingWorker);
+  const env = { token_notification_service: "test-token" };
+  await app.cron(env);
+  assert.equal(app.calls.notifications.length, 0, "initial status is not a transition");
+
+  app.outcomes.set("finance.example", 503);
+  await app.cron(env);
+  assert.equal(app.calls.notifications.length, 1);
+  const notification = app.calls.notifications[0];
+  assert.equal(notification.method, "POST");
+  assert.equal(notification.headers.Authorization, "Bearer test-token");
+  assert.deepEqual(JSON.parse(notification.body), {
+    message: "Finance: operational -> outage (503)"
+  });
+
+  app.outcomes.clear();
+  await app.cron(env);
+  assert.equal(app.calls.notifications.length, 2);
+  assert.deepEqual(JSON.parse(app.calls.notifications[1].body), {
+    message: "Finance: outage -> operational (200)"
+  });
 });
 
 test("page customization is escaped and reflected in the rendered page", async () => {

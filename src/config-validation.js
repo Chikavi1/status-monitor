@@ -47,6 +47,32 @@ export function validateConfig(value) {
   if (typeof monitoring.liveCheckOnEntry !== "boolean") {
     throw new Error("monitoring.liveCheckOnEntry debe ser booleano");
   }
+  if (value.notifications !== undefined) {
+    const { notifications } = value;
+    if (!notifications || typeof notifications.enabled !== "boolean" ||
+        typeof notifications.message !== "string" ||
+        (notifications.enabled && !notifications.message.trim())) {
+      throw new Error("notifications requiere enabled booleano y message no vacío");
+    }
+    requireHttpsUrl(notifications.url, "notifications.url", !notifications.enabled);
+    const supportedVariables = new Set([
+      "previousStatus",
+      "monitor.id",
+      "monitor.name",
+      "monitor.description",
+      "monitor.url",
+      "monitor.status",
+      "monitor.httpStatus",
+      "monitor.responseTime",
+      "monitor.error",
+      "monitor.lastChecked"
+    ]);
+    for (const [, variable] of notifications.message.matchAll(/{{\s*([^{}]+?)\s*}}/g)) {
+      if (!supportedVariables.has(variable)) {
+        throw new Error(`Variable de notificación no soportada: ${variable}`);
+      }
+    }
+  }
   const ids = new Set();
   for (const monitor of monitors) {
     if (!monitor || typeof monitor.id !== "string" ||

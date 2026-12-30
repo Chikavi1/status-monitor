@@ -8,6 +8,7 @@
   "scripts": {
     "dev": "wrangler dev",
     "test": "node --test",
+    "test:telegram": "node --env-file=.dev.vars scripts/telegram-smoke.js",
     "deploy:check": "wrangler deploy --dry-run"
   },
   "keywords": [
