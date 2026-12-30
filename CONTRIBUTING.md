@@ -16,10 +16,11 @@ The second command is a local dry run, not a deployment. It does not validate re
 ## Changes
 
 - Keep changes focused and add tests for behavior changes.
-- Preserve the public API, status names, and KV keys unless a compatible migration is documented.
+- Preserve the public API and status names. Keep the clean D1 schema separate from installation-specific data imports.
 - Use modern JavaScript supported by the Workers runtime and structured JSON logs.
 - Use local mocks in tests instead of real external services.
 - Document configuration, operational, and API changes.
 - Do not commit credentials, personal resource IDs, private configuration, or sensitive logs. Only commit the example configuration files.
+- Never commit personal KV import tools or data exports. Test D1 schema changes and rollback compatibility without touching production.
 
 Before opening a pull request, run the relevant tests and describe the problem, solution, and operational impact.

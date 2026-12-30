@@ -4,310 +4,508 @@
 [![Tests](https://img.shields.io/badge/tests-node:test-5FA04E?logo=node.js&logoColor=white)](test/status.test.mjs)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-A lightweight status page for HTTP services, deployed on Cloudflare Workers. It uses Workers KV for status and history and Cache API to reduce public reads.
+A lightweight HTTP status page on Cloudflare Workers, with transactional D1
+state, incidents, a persistent Telegram notification outbox, and Cache API.
+There are no application runtime dependencies.
 
-## Features
+## Preview
 
-- Concurrent, scheduled HTTP checks with a configurable timeout.
-- Statuses for operational, degraded, unavailable, and unknown conditions.
-- Responsive page with configurable branding, colors, and light or dark themes.
-- Thirty-day history, grouped into eight-hour intervals.
-- Optional live check when a visitor opens the page.
-- Optional Telegram relay notifications for monitor status transitions.
-- Structured logs, Workers observability, and a public JSON API.
-- No application runtime dependencies.
+![Status Monitor showing overall system health, per-service availability, response times, and 30-day history](docs/images/status-monitor.png)
 
-The interface text is currently in Spanish.
-
-## Requirements
-
-- Node.js 22.19.0 or later and npm.
-- A Cloudflare account with access to Workers and Workers KV for deployment.
-- Wrangler 4, installed as a development dependency.
+The Spanish interface retains branding, themes, response times and 30-day history.
+Each service's last check and incident remain available through the API.
 
 ## Quick start
 
-From a fresh clone:
+Requirements: Node.js **22.19.0+**, a Cloudflare Workers Free account with D1,
+and the project's installed Wrangler.
 
-```bash
+```sh
 npm ci
 cp src/config.example.js src/config.js
 cp wrangler.example.toml wrangler.toml
 cp .dev.vars.example .dev.vars
 ```
 
-1. Edit `src/config.js`: replace the example URL with your own public HTTPS health endpoint and customize the page.
-2. Edit `wrangler.toml`: choose a Worker name. For local development, the example KV ID is only a placeholder; before deployment, replace it with your own namespace ID as described below.
-3. If using notifications, set the notification service token in `.dev.vars` and configure `notifications` in `src/config.js`. Do not commit `.dev.vars`.
-4. Run:
+Configure public HTTPS health endpoints and branding in `src/config.js`.
+For a **new, empty local database**:
 
-```bash
+```sh
+npx wrangler d1 execute STATUS_DB --local --file schema.sql
 npm test
-npm run dev
+npm run dev -- --test-scheduled
 ```
 
-Open the address printed by Wrangler, normally `http://localhost:8787/`. Wrangler uses local KV by default during local development. Scheduled checks do not run automatically in local development; see [Cloudflare's local cron testing documentation](https://developers.cloudflare.com/workers/configuration/cron-triggers/#test-cron-triggers-locally). Opening the page performs a live check by default.
+Open the address printed by Wrangler. Local cron does not run automatically:
 
-The copied `src/config.js`, `wrangler.toml`, and `.dev.vars` files are ignored by Git. Only their example files belong in version control. Changes to the local JavaScript or Wrangler configuration require a new deployment; local `.dev.vars` values are not uploaded as production secrets.
+```sh
+curl "http://localhost:8787/cdn-cgi/local/scheduled"
+curl "http://localhost:8787/api/status"
+```
 
-> Ignoring a file does not remove previously committed copies from Git history. Do not put credentials in configuration files or service URLs, even when they are ignored.
+**Triggering a local scheduled event really checks your configured services and,
+if enabled, calls your notification relay.** Use controlled test endpoints and
+disable notifications for development unless deliberately testing delivery.
+Automated tests intercept outbound traffic, including the packaged Worker test.
+
+`src/config.js`, `wrangler.toml` and `.dev.vars` are ignored installation files.
+Never commit credentials, real resource IDs, data exports or private configuration.
+
+### Clean D1 base versus an existing KV installation
+
+**`schema.sql` is the versioned fresh-install schema, not a KV migration.**
+New projects start directly with `STATUS_DB`; there is no KV runtime fallback,
+automatic import, or automatic schema initialization.
+
+Do not run a production cutover as though it were a new installation.
+Keep installation-specific import tools, backups and legacy rollback code outside
+Git. Import into a separate empty D1, validate it locally first, stop the old
+scheduled writer before switching, and retain KV unchanged during validation.
+Never force an import into a populated database or delete KV to make it work.
+
+## How it works
+
+```text
+Minute cron -> acquire D1 lease -> select due monitors
+            -> bounded HTTP checks and targeted failure confirmation
+            -> atomic state + incident + transition + notification outbox
+            -> bounded outbox delivery -> optional independent watchdog ping
+
+Dashboard -> short Cache API entry -> persisted D1 state
+          -> separately cached historical buckets + current counters
+```
+
+The dashboard never probes services. `/api/status?check=1` remains accepted for
+old clients, but is now an alias of the read-only status endpoint.
+
+### Persistence and concurrency
+
+- `monitor_state`: current state, last observation, last success, failure/recovery
+  counters and unflushed availability counters.
+- `incidents`: observed start, end, highest severity and resolution.
+- `transitions`: uniquely identified state changes, including recovery progress.
+- `notification_outbox`: immutable rendered message, delivery attempts, next retry,
+  delivery lease, acceptance time and last error.
+- `history_buckets`: flushed eight-hour counters, with a 30-day retention window.
+- `monitor_runtime`: one scheduler lease, committed owner, completed cycle and
+  last scheduled slot. It does not create a new coordination row every minute.
+
+D1 `batch()` atomically commits state, incidents, transitions and notification
+events. A database constraint fences expired/replaced owners and repeated commits.
+Only one invocation acquires a given minute slot. Crashed owners expire after
+two minutes; work is resumed by a later cron, not a permanent timer.
+
+Read failures do not create incidents or mark all services DOWN. An unavailable
+database prevents safe coordinated checks; the cycle fails visibly and the
+independent watchdog stops receiving success signals. Pending messages survive.
+Do not run old KV and new D1 schedulers concurrently: their locks are independent.
 
 ## Configuration
 
-### Monitors
-
-Edit the `monitors` list in `src/config.js`:
+### Monitors and health checks
 
 ```js
 {
   id: "api",
   name: "Main API",
   description: "Primary service",
-  url: "https://example.com/health",
+  url: "https://example.com/ready",
+  criticality: "critical",
+  intervalSeconds: 60,
+  timeoutMs: 5000,
+  expectedStatuses: [200],
+  expectedBody: { path: "database.ready", value: true },
+  degradedAfterMs: 1500,
   enabled: true
 }
 ```
 
-- `id`: unique, stable identifier used for status and history; use lowercase letters, numbers, hyphens, or underscores.
-- `name` and `description`: public-facing text.
-- `url`: public HTTPS endpoint compatible with `GET`. The example URL is a placeholder; replace it.
-- `enabled`: optional; set to `false` to skip the monitor.
+Only identity, name, description and URL are required.
 
-List order determines display order. Changing the monitor configuration invalidates the current status snapshot until the next scheduled check. Keep IDs stable to preserve the association with existing history.
+| Option | Default / behavior |
+|---|---|
+| `id` | Stable, unique lowercase identifier; keep it to preserve history. |
+| `criticality` | `critical` or `secondary`; default `critical`. |
+| `intervalSeconds` | Critical: 60; secondary: 300. Multiples of 60, up to 86,400. Use 120 for a two-minute secondary service. |
+| `timeoutMs` | Inherits `monitoring.timeoutMs`; maximum 5,000 ms to bound cycles. |
+| `expectedStatuses` | Any 2xx if omitted; otherwise a nonempty list of accepted 2xx codes. |
+| `expectedBody` | Optional JSON dot-path/scalar equality. Body inspection is limited to 8 KiB. |
+| `degradedAfterMs` | Optional latency threshold; choose from measured service p95/p99, not guesswork. |
+| `enabled` | Set `false` to stop checking/displaying a monitor without erasing its history. |
+
+Checks use GET, request no cached data, and **do not follow redirects**. A login
+redirect is not a successful health check. An HTTP 200 page alone does not prove
+dependency readiness: implement a cheap, side-effect-free readiness endpoint
+that returns failure when essential dependencies are unavailable. Liveness should
+not fail merely because a nonessential dependency is slow.
+
+Renaming a monitor or changing its interval does not reset incidents. Changing
+its URL or response-validation contract resets only that monitor's confirmation
+baseline and closes any old incident as `reconfigured`, not `recovered`.
+Disabling/removing it closes its open incident as `disabled`, without a recovery
+alert; reenabling starts a new confirmation baseline without deleting history.
+Initial healthy checks are silent; an initially unhealthy service is confirmed
+and can generate its first incident.
+
+### Monitoring controls
+
+| `monitoring` option | Default / limits |
+|---|---|
+| `timeoutMs` | 5,000 ms; inherited by individual monitors. |
+| `refreshMs` | Browser polling, 30,000 ms; independent of service check intervals. |
+| `concurrency` | 4, configurable from 1 to 4. |
+| `maxHealthRequests` | 32, configurable from 2 to 40. |
+| `confirmationDelayMs` | 10,000 ms, maximum 15,000. Zero is useful in tests. |
+| `failureThreshold` | 2 consecutive failed observations; configurable up to 5. |
+| `recoveryThreshold` | 2 consecutive healthy scheduled observations; up to 5. |
+
+The legacy `liveCheckOnEntry` option is accepted but ignored.
+The cron in `wrangler.example.toml` ticks every minute; monitors only run when due.
+Cadence uses scheduled minute slots, not the previous response completion time,
+so a slow check does not accidentally make a one-minute monitor run every two minutes.
+
+Each selected service reserves two HTTP attempts, even if it ends up using one.
+With the default budget, up to **16 due monitors** fit per cycle. Deferred work is
+logged as `check_budget_exhausted` and makes supervision unhealthy; it is not
+silently treated as successfully checked. Size/split monitor groups before
+increasing beyond that capacity. Increasing concurrency does not increase the
+50-external-subrequest allowance.
+
+The maximum configured HTTP budget is 40 health attempts + 8 notifications +
+1 watchdog ping = 49 external requests. Redirects cannot secretly multiply it.
+Bindings are measured separately. Large batches must also fit CPU and wall time;
+cycles exceeding the execution budget fail supervision.
+
+### State machine
+
+| State | Behavior / public status |
+|---|---|
+| `UP` | Healthy / `operational`. |
+| `DEGRADED` | Sustained latency degradation / `degraded`. |
+| `DOWN` | Consecutive failed observations / `outage`. |
+| `RECOVERING` | Initial recovery, not yet stable / `degraded`. |
+| `UNKNOWN` | No valid baseline or stale information / `unknown`. |
+
+A first failure from an established healthy baseline gets one targeted check
+after the confirmation delay, not retries of every service. Persistent DOWN
+services receive normal scheduled checks. Two healthy scheduled observations
+confirm recovery. A relapse during recovery stays in the same incident and does
+not send another DOWN alert.
+
+Network errors remain `observedStatus: "unknown"` with an error reason; repeated
+failures confirm that the service is unreachable **from this monitoring location**,
+not proof that it is unavailable everywhere.
+
+With one-minute checks, 5-second timeouts and a 10-second confirmation delay,
+the nominal worst-case confirmation is about `60 + 5 + 10 + 5 = 80 seconds`,
+plus scheduling, database and delivery delays. This is not a real-time SLA.
 
 ### Appearance
 
-| `site` option | Description |
-|---|---|
-| `title` | Page title and header. |
-| `companyName` | Footer text; can be empty. |
-| `logoUrl`, `faviconUrl` | Public HTTPS image URLs, or empty strings. The visitor's browser requests external images. |
-| `theme` | `light`, `dark`, or `auto`. |
-| `colors` | `operational`, `degraded`, and `outage` colors as six-digit hexadecimal values. |
-| `showDescriptions`, `showLatency`, `showHistory` | Show or hide elements on the page; the API still exposes the corresponding data. |
+`site` retains `title`, `companyName`, optional HTTPS `logoUrl`/`faviconUrl`,
+`theme` (`light`, `dark`, `auto`), hexadecimal `colors` (`operational`, `degraded`,
+`outage`), and `showDescriptions`, `showLatency`, `showHistory`.
+Values are validated and escaped; external images are loaded by visitors.
 
-Check color contrast in both themes. Configuration is validated when the Worker loads; `npm test` also validates the local configuration.
+## Telegram and reliable delivery
 
-### Monitoring
+The relay receives a `POST` with `Authorization: Bearer <token_notification_service>`.
+This project does not need your bot token or chat ID.
 
-| `monitoring` option | Description |
-|---|---|
-| `timeoutMs` | Timeout per check, from 1 to 300,000 milliseconds. Default: 5,000. |
-| `refreshMs` | Browser refresh interval, at least 1,000 milliseconds. Default: 30,000. |
-| `liveCheckOnEntry` | Whether the page performs a live check on entry. Default: `true`. |
-
-Disabling `liveCheckOnEntry` does **not** disable or protect `/api/status?check=1`. The browser refresh interval does not change the cron schedule, which is configured separately under `[triggers]` in `wrangler.toml`. Consider costs, the hourly history sampling, and the 75-minute staleness threshold before changing the schedule.
-
-### Telegram notifications
-
-#### Configure the relay and message
-
-The Worker calls your notification service, which handles Telegram delivery. A Telegram bot token and chat ID are not needed in this project. Configure the HTTPS relay URL and message template in your local `src/config.js`:
+Configure `notifications.enabled`, HTTPS `url` and a nonempty `message` in
+`src/config.js`. Add optional buttons with `actions`:
 
 ```js
 notifications: {
   enabled: true,
-  url: "https://your-notification-service.example/v1/alerts/telegram",
-  message: "{{monitor.name}}: {{previousStatus}} -> {{monitor.status}}\nURL: {{monitor.url}}\nHTTP: {{monitor.httpStatus}}"
+  url: "https://relay.example.com/telegram",
+  timeZone: "America/Mexico_City",
+  message: "ALERTA: {{monitor.name}} - {{monitor.status}}",
+  actions: [
+    { label: "Ver estado", url: "https://status.example.com/" },
+    { label: "Runbook", url: "https://example.com/runbook" }
+  ]
 }
 ```
 
-- `enabled`: set to `false` to disable notifications; disabled notifications do not require a token.
-- `url`: your notification service endpoint, not the Telegram Bot API.
-- `message`: a nonempty template shared by all monitors. Template values are substituted as plain text, without evaluating JavaScript.
-
-The Worker sends one `POST` per monitor transition with `Content-Type: application/json`, `Authorization: Bearer <token_notification_service>`, and this body:
+Each action needs a nonempty label and an HTTPS URL without credentials.
+URLs and labels are literal values, not templates. The relay receives:
 
 ```json
-{ "message": "Example API: operational -> outage\nURL: https://example.com/health\nHTTP: 503" }
+{"message":"Revisa la alerta","actions":[{"label":"Ver estado","url":"https://status.example.com/"}]}
 ```
 
-Supported variables:
-
-| Variable | Value |
-|---|---|
-| `{{previousStatus}}` | Previous status of this monitor. |
-| `{{monitor.id}}`, `{{monitor.name}}`, `{{monitor.description}}` | Configured monitor identity and description. |
-| `{{monitor.url}}` | Configured health-check URL. |
-| `{{monitor.status}}` | Current `operational`, `outage`, or `unknown` status. |
-| `{{monitor.httpStatus}}` | HTTP response code, or `N/D` if unavailable. |
-| `{{monitor.responseTime}}` | Check duration in milliseconds, or `N/D` if unavailable. |
-| `{{monitor.error}}` | Check error, or `N/D` when there is no error. |
-| `{{monitor.lastChecked}}` | Check timestamp in ISO format, or `N/D` if unavailable. |
-
-Unknown variable names fail configuration validation. Do not include secrets in monitor URLs, descriptions, or message templates: the rendered content is sent to the relay and Telegram.
-
-#### Configure local credentials
-
-From the `status-monitor` project directory, create `.dev.vars` if it does not already exist:
-
-```bash
-cp .dev.vars.example .dev.vars
-```
-
-Replace the placeholder locally:
+Omit `actions` or use `[]` to send only `{"message":"..."}`, as before. Store
+only the raw relay credential in local `.dev.vars`:
 
 ```dotenv
 token_notification_service="YOUR_TOKEN"
 ```
 
-Set only the raw token, without a `Bearer` prefix. Do not add spaces around `=`: older Node versions can otherwise load the surrounding quotes as part of the credential; the CLI detects and rejects that format. The supported project runtime remains Node.js 22.19.0 or later.
+Do not add `Bearer`, spaces around `=`, or literal surrounding quotes to the
+resolved token. Rotate exposed credentials. Local files are not uploaded as secrets.
 
-Do not commit `.dev.vars` or put a real token in `.dev.vars.example`. If Postman works, use the resolved value of its token variable, not the literal `{{token}}` text. Rotate credentials if they have been exposed.
+Supported template placeholders:
 
-#### Send a real test message
+- `{{previousStatus}}`
+- `{{monitor.id}}`, `{{monitor.name}}`, `{{monitor.description}}`, `{{monitor.url}}`
+- `{{monitor.status}}`, `{{monitor.state}}`, `{{monitor.httpStatus}}`
+- `{{monitor.responseTime}}`, `{{monitor.error}}`, `{{monitor.lastChecked}}`
+- `{{event.id}}`, `{{incident.startedAt}}`, `{{incident.durationSeconds}}`
 
-Run these commands from `status-monitor`, not from the notification service repository:
+`notifications.timeZone` controls the dates in notifications using an IANA time
+zone. For Guadalajara, use `America/Mexico_City`; for example, `30/12/2026,
+11:01:00 GMT-6`. If omitted, the default is `UTC`. Invalid zones fail configuration
+validation. This does not change timestamps in storage or the public API, which
+continues to return ISO timestamps. Pending notifications keep their original text.
 
-```bash
-# Default message: "Test Luis."
-npm run test:telegram
+Unknown placeholders fail validation. Messages and buttons are frozen when the
+transition is committed; retries retain the same event ID and payload. Pending
+notifications created before buttons were configured remain unchanged. A duration is the
+**observed incident duration**, including confirmation/recovery, not the exact
+unobservable instant the server stopped serving traffic.
 
-# Custom message:
-npm run test:telegram -- "Prueba personalizada"
+### When notifications happen
 
-# Equivalent pnpm command (an optional -- separator is also supported):
-pnpm run test:telegram -- "Prueba personalizada"
-```
-
-This command makes a real outbound request using `notifications.url` and the token loaded from `.dev.vars`. Notifications must be enabled. It sends the supplied text literally: it does not render the configured template, run monitor checks, trigger the cron, or modify KV.
-
-An HTTP `2xx` response prints an acceptance message and exits successfully. Check Telegram separately to confirm delivery. Failures exit with a nonzero code and a readable error, without a stack trace; JSON error details from the relay are displayed with the configured token redacted. Requests time out after 10 seconds and redirects are rejected.
-
-| Symptom | Check |
+| Situation | Notification |
 |---|---|
-| `Missing script: test:telegram` | Run the command from this project's root directory. |
-| `.dev.vars: not found` | Create the local credentials file in this project's root directory. |
-| Literal quotes in the token | Remove spaces around `=` in `.dev.vars`. |
-| HTTP `401` or `403` | Read the relay's error detail; verify the token, endpoint URL, and endpoint permissions. |
-| Connection error or timeout | Check the relay URL and network connectivity. |
-| Unsupported Node engine | Use Node.js 22.19.0 or later, also required by Wrangler. |
+| First healthy baseline | None |
+| One transient failed check followed by success | None |
+| Confirmed degradation | One degraded event |
+| Confirmed DOWN, or escalation of degraded to DOWN | One DOWN event |
+| Still DOWN | No reminders |
+| First recovery success (`RECOVERING`) | None |
+| Failure during recovery | No repeated DOWN event for the same incident |
+| Confirmed recovery (`UP`) | One recovery event, with duration |
+| Relay unavailable | Same event stays pending |
+| Cosmetic configuration change | No new baseline or alert |
 
-#### Automatic alerts and production
+Button payloads are stored in the existing outbox message column, so no database
+migration is required. Before rolling back to a version without button support,
+resolve pending button notifications; older versions cannot decode those payloads.
 
-Only scheduled checks send automatic alerts. They compare each monitor against the stored snapshot:
+Messages are delivered **in monitor order**: a recovery cannot overtake its
+pending DOWN message. Delivery uses a 10-second timeout, at most eight events per
+cycle and two concurrent sends. Network failures, 408, 429 and 5xx retry with
+exponential backoff, jitter and bounded `Retry-After`. At most six attempts are
+made; other HTTP failures, including 401/403/redirects, are blocked immediately.
+Blocked events and pending deliveries older than ten minutes make supervision
+unhealthy. Finished/blocked events and closed incident history have 30-day retention;
+unfinished retryable events are not deleted by cleanup.
 
-- The first run establishes a baseline without an alert. A monitor configuration change also resets the notification baseline.
-- Each status transition sends a separate message, including failures, `unknown` results, and recoveries.
-- Repeated identical statuses do not send another alert. A different HTTP code or error alone does not trigger an alert if the status stays the same.
-- Page visits and `/api/status?check=1` do not send alerts or update the shared baseline.
+After fixing a permanent relay error, explicitly requeue reviewed events:
 
-The snapshot is saved before notifications are sent. Failed sends are logged and fail the scheduled task, but are not automatically retried on later unchanged checks. KV's eventual consistency and overlapping runs can also cause duplicate alerts; delivery is not exactly-once. Reliable retries and deduplication would require additional coordination or a queue.
-
-For production, configure the same token as a Worker secret, then deploy your configuration:
-
-```bash
-npx wrangler secret put token_notification_service
-npx wrangler deploy
+```sql
+UPDATE notification_outbox
+SET dead=0, attempts=0, next_attempt=0, last_error=NULL
+WHERE event_id='REVIEWED_EVENT_ID' AND finished_at IS NULL;
 ```
 
-Wrangler does not upload `.dev.vars` as production secrets. Check Workers Logs for `notification_sent`, `notification_failed`, and `monitoring_failed`. To test the complete automatic flow, use a controlled health endpoint: allow a scheduled baseline check, make the endpoint return an error for the next scheduled check, then restore it to verify the recovery message. Local cron testing is linked in [Quick start](#quick-start).
+Do not acknowledge/delete events just to silence supervision.
+Disabling notifications pauses delivery and stops creating new notification
+events; reenabling resumes the existing backlog.
 
-#### Automated tests without sending messages
+**Exactly-once delivery needs relay support.** The Worker sends
+`Idempotency-Key: <event.id>`, but the relay must persist/enforce it. Without that,
+an accepted request followed by a lost response can be delivered twice.
+HTTP 2xx confirms relay acceptance, not independent Telegram delivery.
 
-```bash
-npm test
+### Real CLI test
 
-# Focused CLI tests:
-node --test test/telegram-cli.test.mjs
+From this project's root, with notifications enabled:
+
+```sh
+npm run test:telegram -- "Mensaje de prueba"
+pnpm run test:telegram -- "Mensaje de prueba"
 ```
 
-The tests mock outbound requests and KV. They cover template substitution on status transitions and recovery, CLI argument handling, credential validation, error reporting, and token redaction without contacting the relay or Telegram.
+This sends real text and the configured buttons to the relay without checking services or changing D1.
+The optional pnpm `--` separator is supported. It times out after ten seconds,
+rejects redirects, redacts the token from reported relay errors and exits nonzero
+on failure. A 403 usually means wrong credentials or endpoint permissions; if
+Postman works, compare the resolved token, not its variable name.
 
-## Deploy
+## Dashboard API and freshness
 
-1. Authenticate and create a namespace in your own Cloudflare account:
+- `GET /api/status`: persisted status and history; no HTTP checks.
+- `GET /api/status?check=1`: compatibility alias, also read-only.
+- `GET /api/health`: uncached supervision/readiness; 503 before a successful
+  cycle, after two minutes without one, or for blocked/overdue notification delivery.
 
-   ```bash
-   npx wrangler login
-   npx wrangler kv namespace create STATUS_KV
+Public responses preserve `status`, `lastUpdated`, `updatedAt`, `overallStatus`,
+`summary`, `services`, `latency`, `checkedAt`, `lastKnown` and `history`.
+Additional fields include `state`, `observedStatus`, `lastSuccessfulCheck`,
+`lastIncidentAt`, `stateChangedAt`, `intervalSeconds`, `pendingFailure` and `stale`.
+`updatedAt` is the latest persisted check; `lastRunCompletedAt` separately tracks
+successful completion of the full cycle, including delivery supervision.
+`lastKnown` now records the last successful observation timestamp; historical HTTP
+codes/latencies are not invented. Health URLs and outbox contents are not public.
+
+Browsers receive `Cache-Control: no-store`; the Worker caches snapshots for at
+most **10 seconds per data center**. This is bounded eventual freshness, not
+global immediate invalidation. History is cached separately and invalidated by
+the hour and each monitor's flush/configuration generation. Pending counters are
+merged without double-counting transactionally flushed history.
+
+A service expires after its interval + 60 seconds grace + twice its timeout.
+Expired information becomes UNKNOWN, never old green or a fabricated DOWN.
+After cache expiry, D1 failure produces HTTP 503; no long-lived healthy fallback
+is used. The browser replaces previous readings and clears unreliable cards.
+
+Availability uses scheduled final observations, including unknowns, rather than
+hourly snapshots; confirmation probes do not inflate the denominator. Bars cover
+90 eight-hour slots. A slow but ready response remains available; latency
+degradation is tracked separately through state transitions. Unknown observations
+count conservatively as non-operational and are not silently omitted.
+
+## External supervision
+
+Use an independent provider, such as a dead-man's-switch service, to detect a
+stopped cron or exhausted storage. Optionally configure the ignored secret
+`MONITOR_HEARTBEAT_URL` with the provider's private HTTPS ping URL.
+
+The Worker sends a single success POST after persisted work and outbox processing.
+Duplicate cron invocations and failed/deferred cycles do not ping. Set a suitable
+period/grace (for example one minute plus one minute) and an independent alert
+channel, not only the same relay. A failed monitored service does not by itself
+mean the monitor is broken.
+
+Alternatively, an independent HTTP monitor can inspect `/api/health`.
+Do not add timer-based heartbeats to application services unless they prove
+useful work; batch jobs should signal actual completion.
+
+## Deployment and rollback
+
+The commands below are **operator actions**, not automatically executed by setup.
+
+### New installation
+
+1. Authenticate to the intended account and create a new D1:
+
+   ```sh
+   npx wrangler d1 create status-monitor
    ```
 
-2. Replace `REPLACE_WITH_YOUR_KV_NAMESPACE_ID` in your local `wrangler.toml` with the returned ID. Verify the Worker name and account before deploying. Do not reuse someone else's namespace without permission.
-3. Validate and deploy:
+2. Put its real ID in the ignored `wrangler.toml`. Verify account, Worker name,
+   endpoints, bindings and minute cron. Do not deploy the example placeholder.
+3. Initialize the **new empty** database:
 
-   ```bash
+   ```sh
+   npx wrangler d1 execute STATUS_DB --remote --file schema.sql
+   ```
+
+4. Configure required secrets through your approved secret-management workflow.
+   `wrangler secret put` can deploy a new version immediately; do not casually
+   change secrets on an existing production Worker.
+5. Validate and deploy only when approved:
+
+   ```sh
    npm test
    npm run deploy:check
    npx wrangler deploy
    ```
 
-4. Check `/api/status`, confirm the cron trigger in the Cloudflare dashboard, and review Workers Logs and Traces. If the cron has not produced a snapshot yet, `/api/status?check=1` provides a live result without persisting it.
+6. Observe completed cycles, incidents, acceptance and actual Telegram delivery.
+   Schedule changes can take up to 15 minutes to propagate.
 
-`deploy:check` is a dry run: it verifies packaging, not remote bindings or deployed behavior.
+The dry run verifies packaging, not remote IDs, account quotas or production CPU.
 
-## How it works
+### Rollback
 
-```text
-Cron Trigger (every 5 minutes)
-        |
-        v
-Concurrent checks --> configured HTTPS services
-        |
-        v
-Changed status or hourly sample?
-        | yes
-        v
-Workers KV: status:latest + legacy status:history
-        |
-        v
-Cache API (30-second freshness)
-        |
-        v
-/api/status or public page
+- Record the stable Worker version and export D1 before any later schema change.
+- Roll back only to a version compatible with the current schema.
+- Coordinate scheduler changes and in-flight work; never activate two independent
+  notification writers.
+- Keep pending events, D1 and any retained legacy KV intact.
+- A Worker code rollback **does not restore databases, bindings or their data**.
+- Returning to a legacy KV version requires the installation's private runbook:
+  frozen KV cannot reproduce the D1-era history automatically.
+
+See [Cloudflare rollback limitations](https://developers.cloudflare.com/workers/versions-and-deployments/rollbacks/).
+
+### Manual production checklist
+
+- [ ] Confirm intended account, Free plan headroom, real D1 ID and no remote dev bindings.
+- [ ] For an existing installation: backup, locally validate import and stop the old writer.
+- [ ] Verify `schema.sql` is bootstrap only; no private import/export/config files staged.
+- [ ] Test real readiness semantics; do not mistake login/homepage 200 for healthy dependencies.
+- [ ] Test transient failure, confirmed DOWN, unchanged DOWN, recovery and relapse.
+- [ ] Verify one transition/event under simultaneous invocations.
+- [ ] Fail the relay, restore it, check ordered retries and permanent-error visibility.
+- [ ] Confirm relay idempotency support or accept/document residual duplicates.
+- [ ] Verify dashboard visits produce zero health requests and stale data becomes UNKNOWN.
+- [ ] Test independent supervision by deliberately stopping a controlled test scheduler.
+- [ ] Measure production CPU p95/p99, D1 rows, logs and account-wide usage before expanding.
+- [ ] Rehearse rollback and retain both data stores during the validation window.
+
+## Observability and cost comparison
+
+Structured `monitoring_metrics` and `request_metrics` include invocation type,
+HTTP subrequests, checks, confirmations, notification attempts/errors/retries,
+D1 calls/statements, actual D1 `rows_read`/`rows_written`, D1 retries/duration,
+remaining KV operations (zero), errors and wall time. Scheduled logs include a run ID.
+
+**CPU is not wall time.** Workers does not expose a trustworthy per-invocation CPU
+stopwatch to this code: `cpuMs` is intentionally null and points to Workers
+Analytics. Use [Workers metrics](https://developers.cloudflare.com/workers/observability/metrics-and-analytics/)
+for CPU percentiles, memory per isolate and GC. Use D1 metrics for billed rows and
+Observability for ingest bytes; logs are not an independent billing ledger.
+Keep account-wide daily quota alerts; other projects share Free allowances.
+
+Example: four services, all configured every minute, no visitors/incidents:
+
+| Metric/day | Previous five-minute KV implementation | New D1 implementation |
+|---|---:|---:|
+| Cron invocations | 288 | 1,440 |
+| Base health HTTP requests | 1,152 | 5,760 |
+| Health HTTP per dashboard visit | 4 | 0 |
+| KV cron reads | About 288 | 0 |
+| Stable KV writes | About 24 | 0 |
+| D1 state/coordination writes | 0 | About 10,080 |
+| D1 hourly bucket writes | 0 | About 96, plus new-row/index overhead |
+| Watchdog pings, if configured | 0 | 1,440 |
+
+The stable D1 estimate is `R × (N + 3) + 24 × N`, where `R=86400/intervalSeconds`.
+Initial inserts, transition indexes, incidents, deliveries and retention deletes
+add writes. Public cache misses add D1 reads; hourly history caching avoids
+reading all 360 historical rows on every refresh. More monitoring does not
+magically consume less: savings come from eliminating visitor checks and
+using lower frequencies for secondary services.
+
+Workers Free currently provides 100,000 invocations/day, 10 ms CPU/invocation
+and 50 external subrequests/invocation. D1 Free provides 5 million rows read and
+100,000 rows written/day. Four one-minute services use roughly 10.2% of the D1
+write allowance before incidental overhead. **$0 is expected only if the entire
+account remains within its allowances**; relay/provider costs are separate.
+
+At 100 services all checked every minute the simple D1 write model exceeds
+100,000/day, before indexes, and cannot fit this single group's HTTP budget.
+Ten critical one-minute services plus ninety five-minute services yield 40,320
+base checks/day, but still require appropriately partitioned execution groups.
+Do not deploy that scale using this four-service capacity assumption.
+
+Each continuously open browser tab still invokes the Worker 2,880 times/day at
+30-second refresh, even on cache hits. Roughly 35 such tabs exceed the request
+allowance. Targets that are Workers in the same account also consume inbound
+requests on those targets.
+
+Sources: [Workers pricing](https://developers.cloudflare.com/workers/platform/pricing/),
+[Workers limits](https://developers.cloudflare.com/workers/platform/limits/),
+[D1 pricing](https://developers.cloudflare.com/d1/platform/pricing/),
+[Observability pricing](https://developers.cloudflare.com/observability/pricing/).
+
+## Testing and contributing
+
+```sh
+npm test
+node --test test/monitoring.test.mjs test/status.test.mjs
+node --test test/telegram-cli.test.mjs
 ```
 
-The cron checks enabled monitors and stores a snapshot when status changes or an hourly history sample is due. History retains up to 90 eight-hour buckets. Public requests use a local Cache API entry before reading KV; a cached backup may be used if KV is unavailable. The live-check endpoint runs checks for that request only and does not change shared status or history.
-
-| Status | Meaning |
-|---|---|
-| `operational` | The HTTP response is successful. |
-| `outage` | The service responded with a non-successful HTTP status. |
-| `unknown` | A timeout, connection error, or otherwise indeterminate result. |
-| `degraded` | Overall status indicates a mixture of service states. |
-
-Checks follow redirects; the final response determines success. Network failures are `unknown` because they do not prove the service itself is down. `lastKnown` retains the last valid HTTP result.
-
-## API
-
-### Shared status
-
-```http
-GET /api/status
-```
-
-Returns the stored snapshot and history. Browser caching is disabled with `Cache-Control: no-store`.
-
-### Live check
-
-```http
-GET /api/status?check=1
-```
-
-Runs checks immediately for that response without updating shared status. The endpoint is public and can create outbound traffic.
-
-The response retains compatibility fields including `status`, `lastUpdated`, `updatedAt`, `overallStatus`, `summary`, `latency`, `checkedAt`, and `history`. `services[].status` uses `outage`; the legacy `overallStatus` value uses `down` for an overall outage.
-
-## Security and operations
-
-- Store secrets using [Wrangler secrets](https://developers.cloudflare.com/workers/configuration/secrets/), not in source, URLs, or configuration files. Git ignore is not encryption or access control.
-- Do not expose sensitive endpoints, credentials, internal metadata, or personal data in public responses or logs. Local configuration is bundled into the deployed Worker; public-facing values and image URLs reach visitors.
-- The public live-check endpoint can generate outbound traffic. Apply suitable Cloudflare WAF, rate limiting, and bot controls; rate limiting alone is not an authorization boundary.
-- Use HTTPS health endpoints with no side effects and minimal response bodies. Use independent external monitoring when regional failures matter.
-- Estimate costs and load before increasing check frequency or traffic, and monitor [Workers](https://developers.cloudflare.com/workers/platform/limits/) and [KV](https://developers.cloudflare.com/kv/platform/pricing/) limits.
-- Review compatibility changes and run tests before updating the Worker's compatibility date.
-
-## Consistency and limitations
-
-Workers KV is eventually consistent: writes may take 60 seconds or longer to appear elsewhere. Cache API entries are local to each data center and can be evicted early. KV does not offer global compare-and-swap or transactions; overlapping runs or stale reads can lose history updates. Strong coordination requires a different design, such as Durable Objects.
-
-History samples at most once per hour, so availability percentages are estimates based on available samples, not every five-minute check. If a valid snapshot is older than 75 minutes or unavailable, services are shown as `unknown`.
-
-With the default cron there are approximately 288 scheduled runs per day, each checking every enabled service. KV operations and costs vary with status changes, history sampling, cache behavior, traffic, and account limits.
-
-## Contributing and security reports
-
-See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md). Preserve existing API fields, statuses, and KV keys unless a compatible migration is documented.
+Tests use real in-memory SQLite for transactions and a packaged Worker with
+isolated D1 in workerd. Runtime testing uses Wrangler's installed Miniflare,
+without adding a separate runtime dependency or contacting configured services.
+Read [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).
 
 ## License
 
