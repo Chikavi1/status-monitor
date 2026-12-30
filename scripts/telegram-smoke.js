@@ -1,5 +1,6 @@
 import config from "../src/config.js";
 import { validateConfig } from "../src/config-validation.js";
+import { notificationPayload } from "../src/notification-payload.js";
 
 async function main() {
   const { notifications } = validateConfig(structuredClone(config));
@@ -26,7 +27,7 @@ async function main() {
         Authorization: `Bearer ${token}`,
         "Content-Type": "application/json"
       },
-      body: JSON.stringify({ message }),
+      body: JSON.stringify(notificationPayload(message, notifications.actions)),
       signal: AbortSignal.timeout(10000),
       redirect: "error"
     });

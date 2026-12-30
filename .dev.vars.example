@@ -1,1 +1,3 @@
 token_notification_service="REPLACE_WITH_NOTIFICATION_SERVICE_TOKEN"
+# Optional private success-ping URL from an independent watchdog:
+# MONITOR_HEARTBEAT_URL="https://watchdog.example/your-private-ping"

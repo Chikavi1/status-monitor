@@ -1,450 +1,9 @@
 import config from "./config.js";
 import { validateConfig } from "./config-validation.js";
+import { runMonitoring, metricsFor, log } from "./monitoring.js";
+import { readStatus, statusResponse } from "./status-api.js";
 
 const CONFIG = validateConfig(structuredClone(config));
-const MONITORS = CONFIG.monitors.filter(monitor => monitor.enabled !== false);
-const MONITOR_CONFIG_VERSION = JSON.stringify({
-  fetchRouting: "global_fetch_strictly_public",
-  monitors: MONITORS.map(({ id, name, description, url }) => [id, name, description, url])
-});
-const TIMEOUT = CONFIG.monitoring.timeoutMs;
-const KV_KEY = "status:latest";
-const HISTORY_KEY = "status:history";
-const HISTORY_BUCKET_MS = 8 * 60 * 60 * 1000;
-const HISTORY_SLOTS = 90;
-const CACHE_FRESH_MS = 30 * 1000;
-const CACHE_BACKUP_SECONDS = 24 * 60 * 60;
-const STATUS_STALE_MS = 75 * 60 * 1000;
-
-async function checkService(service) {
-  const started = Date.now();
-  try {
-    const response = await fetch(service.url, {
-      method: "GET",
-      headers: { "User-Agent": "StatusMonitor/1.0" },
-      signal: AbortSignal.timeout(TIMEOUT),
-      redirect: "follow"
-    });
-    const responseTime = Date.now() - started;
-    if (response.body) {
-      try {
-        await response.body.cancel();
-      } catch (error) {
-        logEvent("error", "response_cancel_failed", {
-          serviceId: service.id, message: String(error?.message || error)
-        });
-      }
-    }
-    return {
-      id: service.id,
-      name: service.name,
-      description: service.description,
-      status: response.ok ? "operational" : "outage",
-      httpStatus: response.status,
-      responseTime,
-      lastChecked: new Date().toISOString()
-    };
-  } catch (error) {
-    return {
-      id: service.id,
-      name: service.name,
-      description: service.description,
-      status: "unknown",
-      httpStatus: null,
-      responseTime: Date.now() - started,
-      error: error?.name === "TimeoutError" || error?.name === "AbortError"
-        ? "Request timeout"
-        : "Connection failed",
-      lastChecked: new Date().toISOString()
-    };
-  }
-}
-
-function logEvent(level, event, details = {}) {
-  console[level](JSON.stringify({ event, ...details }));
-}
-
-async function checkAllServices(previous) {
-  const checks = Promise.allSettled(MONITORS.map(checkService));
-  const [results, previousStatus] = await Promise.all([checks, previous]);
-  return results.map((result, index) => {
-    const monitor = MONITORS[index];
-    const prior = previousStatus?.configVersion === MONITOR_CONFIG_VERSION
-      ? previousStatus.services.find(service => service.id === monitor.id)
-      : null;
-    const service = result.status === "fulfilled" ? result.value : {
-      id: monitor.id,
-      name: monitor.name,
-      description: monitor.description,
-      status: "unknown",
-      httpStatus: null,
-      responseTime: null,
-      lastChecked: new Date().toISOString(),
-      error: "Check failed"
-    };
-    const lastKnown = service.status === "unknown"
-      ? prior?.lastKnown || null
-      : {
-          status: service.status,
-          httpStatus: service.httpStatus,
-          responseTime: service.responseTime,
-          lastChecked: service.lastChecked
-        };
-    logEvent(result.status === "rejected" ? "error" : "log", "service_check", {
-      serviceId: monitor.id,
-      status: service.status,
-      httpStatus: service.httpStatus,
-      durationMs: service.responseTime,
-      ...(service.error ? { error: service.error } : {})
-    });
-    return {
-      ...service,
-      lastKnown,
-      lastKnownStatus: lastKnown?.status || null,
-      lastKnownChecked: lastKnown?.lastChecked || null
-    };
-  });
-}
-
-function normalizeService(service) {
-  const status = service.status === "down"
-    ? (service.error ? "unknown" : "outage")
-    : service.status;
-  const lastChecked = service.lastChecked || service.checkedAt || null;
-  const lastKnown = service.lastKnown || (status === "unknown"
-    ? (service.lastKnownStatus ? {
-        status: service.lastKnownStatus,
-        httpStatus: null,
-        responseTime: null,
-        lastChecked: service.lastKnownChecked || null
-      } : null)
-    : {
-        status,
-        httpStatus: service.httpStatus,
-        responseTime: service.responseTime ?? service.latency ?? null,
-        lastChecked
-      });
-  return {
-    ...service,
-    status,
-    responseTime: service.responseTime ?? service.latency ?? null,
-    lastChecked,
-    lastKnown,
-    lastKnownStatus: lastKnown?.status || null,
-    lastKnownChecked: lastKnown?.lastChecked || null
-  };
-}
-
-async function getPreviousStatus(env) {
-  const snapshot = await env.STATUS_KV.get(KV_KEY, { type: "json", cacheTtl: 30 });
-  if (!snapshot) {
-    const history = await env.STATUS_KV.get(HISTORY_KEY, { type: "json", cacheTtl: 30 });
-    if (!history) return null;
-    if (!history.services || typeof history.services !== "object") {
-      throw new Error("Invalid status history");
-    }
-    return { services: [], historyData: history };
-  }
-  if (!Array.isArray(snapshot.services)) throw new Error("Invalid status snapshot");
-
-  const history = snapshot.historyData || await env.STATUS_KV.get(
-    HISTORY_KEY, { type: "json", cacheTtl: 30 }
-  ) || { services: {} };
-  if (!history.services || typeof history.services !== "object") {
-    throw new Error("Invalid status history");
-  }
-  return {
-    ...snapshot,
-    services: snapshot.services.map(normalizeService),
-    historyData: history
-  };
-}
-
-function hasStatusChanged(previous, services) {
-  if (!previous || previous.configVersion !== MONITOR_CONFIG_VERSION) return true;
-  if (previous.services.length !== services.length) return true;
-  return services.some(service => {
-    const prior = previous.services.find(item => item.id === service.id);
-    return !prior || prior.status !== service.status ||
-      prior.httpStatus !== service.httpStatus || prior.error !== service.error;
-  });
-}
-
-function recordHistory(history, services, checkedAt) {
-  const sampleHour = Math.floor(checkedAt / (60 * 60 * 1000));
-  if (
-    history.lastSampleHour === sampleHour &&
-    history.lastSampleConfigVersion === MONITOR_CONFIG_VERSION
-  ) return false;
-  if (!services.some(service => service.status !== "unknown")) return false;
-
-  const slot = Math.floor(checkedAt / HISTORY_BUCKET_MS) * HISTORY_BUCKET_MS;
-  const oldestSlot = slot - (HISTORY_SLOTS - 1) * HISTORY_BUCKET_MS;
-
-  for (const service of services) {
-    const records = (history.services[service.id] || [])
-      .filter(record => record.slot >= oldestSlot);
-    if (service.status === "unknown") {
-      history.services[service.id] = records;
-      continue;
-    }
-    const current = records.find(record => record.slot === slot);
-
-    if (current) {
-      current.checks += 1;
-      if (service.status === "operational") current.operational += 1;
-    } else {
-      records.push({
-        slot,
-        checks: 1,
-        operational: service.status === "operational" ? 1 : 0
-      });
-    }
-
-    history.services[service.id] = records;
-  }
-
-  history.lastSampleHour = sampleHour;
-  history.lastSampleConfigVersion = MONITOR_CONFIG_VERSION;
-  return true;
-}
-
-async function saveStatusIfChanged(env, previous, services, checkedAt) {
-  const changed = hasStatusChanged(previous, services);
-  const history = structuredClone(previous?.historyData || { services: {} });
-  const sampled = recordHistory(history, services, checkedAt);
-  if (!changed && !sampled && previous?.schemaVersion === 2) {
-    logEvent("log", "status_unchanged", { checkedAt: new Date(checkedAt).toISOString() });
-    return false;
-  }
-  const snapshot = {
-    schemaVersion: 2,
-    configVersion: MONITOR_CONFIG_VERSION,
-    updatedAt: new Date(checkedAt).toISOString(),
-    services,
-    historyData: history
-  };
-  await env.STATUS_KV.put(KV_KEY, JSON.stringify(snapshot));
-  logEvent("log", "status_saved", { changed, sampled, updatedAt: snapshot.updatedAt });
-  return true;
-}
-
-function renderNotificationMessage(template, service, previousStatus) {
-  const values = {
-    previousStatus,
-    "monitor.id": service.id,
-    "monitor.name": service.name,
-    "monitor.description": service.description,
-    "monitor.url": MONITORS.find(monitor => monitor.id === service.id).url,
-    "monitor.status": service.status,
-    "monitor.httpStatus": service.httpStatus ?? "N/D",
-    "monitor.responseTime": service.responseTime ?? "N/D",
-    "monitor.error": service.error || "N/D",
-    "monitor.lastChecked": service.lastChecked || "N/D"
-  };
-  return template.replace(/{{\s*([^{}]+?)\s*}}/g, (_, variable) => values[variable] ?? "");
-}
-
-async function notifyStatusChanges(env, previous, services) {
-  const settings = CONFIG.notifications;
-  if (!settings?.enabled || previous?.configVersion !== MONITOR_CONFIG_VERSION) return;
-
-  const changedServices = services.flatMap(service => {
-    const prior = previous.services.find(item => item.id === service.id);
-    return prior && prior.status !== service.status
-      ? [{ service, previousStatus: prior.status }]
-      : [];
-  });
-  if (!changedServices.length) return;
-
-  const token = env.token_notification_service;
-  if (!token) throw new Error("Missing token_notification_service secret");
-
-  await Promise.all(changedServices.map(async ({ service, previousStatus }) => {
-    let response;
-    try {
-      response = await fetch(settings.url, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${token}`,
-          "Content-Type": "application/json"
-        },
-        body: JSON.stringify({
-          message: renderNotificationMessage(settings.message, service, previousStatus)
-        })
-      });
-    } catch (error) {
-      logEvent("error", "notification_failed", {
-        serviceId: service.id,
-        message: String(error?.message || error)
-      });
-      throw error;
-    }
-    if (!response.ok) {
-      logEvent("error", "notification_failed", {
-        serviceId: service.id,
-        httpStatus: response.status
-      });
-      if (response.body) await response.body.cancel();
-      throw new Error(`Notification service returned HTTP ${response.status}`);
-    }
-    if (response.body) {
-      try {
-        await response.body.cancel();
-      } catch (error) {
-        logEvent("error", "notification_response_cancel_failed", {
-          serviceId: service.id,
-          message: String(error?.message || error)
-        });
-      }
-    }
-    logEvent("log", "notification_sent", { serviceId: service.id });
-  }));
-}
-
-async function refreshStatus(env) {
-  try {
-    const previous = await getPreviousStatus(env);
-    const services = await checkAllServices(previous);
-    await saveStatusIfChanged(env, previous, services, Date.now());
-    await notifyStatusChanges(env, previous, services);
-  } catch (error) {
-    logEvent("error", "monitoring_failed", { message: String(error?.message || error) });
-    throw error;
-  }
-}
-
-function getHistory(history) {
-  const currentSlot = Math.floor(Date.now() / HISTORY_BUCKET_MS) * HISTORY_BUCKET_MS;
-  const slots = Array.from(
-    { length: HISTORY_SLOTS },
-    (_, index) => currentSlot - (HISTORY_SLOTS - index - 1) * HISTORY_BUCKET_MS
-  );
-  const byService = {};
-
-  for (const service of MONITORS) {
-    const records = new Map(
-      (history?.services?.[service.id] || []).map(record => [record.slot, record])
-    );
-    byService[service.id] = slots.map(slot => {
-      const record = records.get(slot);
-      return record
-        ? { slot, checks: record.checks, operational: record.operational }
-        : { slot, checks: 0, operational: 0 };
-    });
-  }
-
-  return { slots, services: byService };
-}
-
-function buildStatusResponse(snapshot, fallback = false) {
-  const validConfig = snapshot?.configVersion === MONITOR_CONFIG_VERSION;
-  const updatedAt = validConfig ? snapshot.updatedAt : null;
-  const updatedMs = Date.parse(updatedAt);
-  const stale = !Number.isFinite(updatedMs) || Date.now() - updatedMs > STATUS_STALE_MS;
-  const services = MONITORS.map(monitor => {
-    const stored = validConfig && snapshot.services.find(item => item.id === monitor.id);
-    const service = stored || {
-      ...monitor, status: "unknown", httpStatus: null, responseTime: null,
-      lastChecked: null, lastKnown: null, lastKnownStatus: null, lastKnownChecked: null
-    };
-    const { url, ...publicService } = service;
-    return {
-      ...publicService,
-      status: stale ? "unknown" : publicService.status,
-      latency: publicService.responseTime,
-      checkedAt: publicService.lastChecked
-    };
-  });
-  const operational = services.filter(service => service.status === "operational").length;
-  const outages = services.filter(service => service.status === "outage").length;
-  const unknown = services.filter(service => service.status === "unknown").length;
-  const status = !services.length || unknown === services.length ? "unknown"
-    : operational === services.length ? "operational"
-      : outages === services.length ? "outage" : "degraded";
-
-  return {
-    status,
-    lastUpdated: updatedAt,
-    updatedAt,
-    overallStatus: status === "outage" ? "down" : status,
-    summary: { total: services.length, operational, down: outages, unknown },
-    services,
-    history: getHistory(snapshot?.historyData),
-    ...(stale ? { warning: "Status data is unavailable or stale" } : {}),
-    ...(fallback ? {
-      source: "cache-fallback",
-      warning: stale ? "KV unavailable; cached status is stale" : "KV unavailable; showing last cached status"
-    } : {})
-  };
-}
-
-async function getCachedStatus(request, env, ctx) {
-  const cache = caches.default;
-  const cacheKey = new Request(new URL("/__status_snapshot_v2", request.url));
-  let cached = null;
-  try {
-    cached = await cache.match(cacheKey);
-    if (cached && Date.now() - Number(cached.headers.get("X-Status-Cached-At")) < CACHE_FRESH_MS) {
-      return buildStatusResponse(await cached.json());
-    }
-  } catch (error) {
-    logEvent("error", "cache_read_failed", { message: String(error?.message || error) });
-    cached = null;
-  }
-  try {
-    const snapshot = await getPreviousStatus(env);
-    if (snapshot) {
-      const cacheResponse = new Response(JSON.stringify(snapshot), {
-        headers: {
-          "Content-Type": "application/json",
-          "Cache-Control": `public, max-age=${CACHE_BACKUP_SECONDS}`,
-          "X-Status-Cached-At": String(Date.now())
-        }
-      });
-      ctx.waitUntil(cache.put(cacheKey, cacheResponse).catch(error => {
-        logEvent("error", "cache_write_failed", { message: String(error?.message || error) });
-      }));
-    }
-    return buildStatusResponse(snapshot);
-  } catch (error) {
-    logEvent("error", "status_read_failed", { message: String(error?.message || error) });
-    if (cached) {
-      try {
-        return buildStatusResponse(await cached.json(), true);
-      } catch (cacheError) {
-        logEvent("error", "cache_decode_failed", { message: String(cacheError?.message || cacheError) });
-      }
-    }
-    throw error;
-  }
-}
-
-async function checkStatusForVisitor(request, env, ctx) {
-  const previousStatus = getCachedStatus(request, env, ctx).catch(error => {
-    logEvent("error", "visitor_history_unavailable", { message: String(error?.message || error) });
-    return { ...buildStatusResponse(null), historyUnavailable: true };
-  });
-  const checks = checkAllServices(previousStatus.then(previous => ({
-    configVersion: MONITOR_CONFIG_VERSION,
-    services: previous.services
-  })));
-  const [previous, services] = await Promise.all([previousStatus, checks]);
-  const result = buildStatusResponse({
-    configVersion: MONITOR_CONFIG_VERSION,
-    updatedAt: new Date().toISOString(),
-    services,
-    historyData: { services: {} }
-  });
-  return {
-    ...result,
-    history: previous.history,
-    source: "live-check",
-    ...(previous.historyUnavailable ? { historyUnavailable: true } : {}),
-    ...(previous.source === "cache-fallback" ? { historyFromCache: true } : {})
-  };
-}
-
 const SECURITY_HEADERS = {
   "X-Content-Type-Options": "nosniff",
   "Referrer-Policy": "strict-origin-when-cross-origin",
@@ -965,6 +524,8 @@ function render(data) {
         : service.status === "degraded"
           ? "Degradado"
           : service.status === "unknown" ? "Desconocido" : "No disponible";
+    if (service.state === "RECOVERING") status.textContent = "Recuperando";
+    if (service.pendingFailure) status.textContent += " · Verificando";
 
     serviceStatus.append(status);
 
@@ -1001,7 +562,7 @@ function render(data) {
 
     for (const record of history) {
       const bar = document.createElement("span");
-      const state = record.checks === 0
+      const state = record.checks === 0 || record.unknown === record.checks
         ? "unknown"
         : record.operational === record.checks
           ? "operational"
@@ -1036,39 +597,19 @@ function render(data) {
 
 let isLoading = false;
 let hasLoadedStatus = false;
-let needsEntryCheck = ${monitoring.liveCheckOnEntry};
-let liveStatus = null;
 
 async function loadStatus() {
   if (isLoading) return;
   isLoading = true;
 
   try {
-    const response = await fetch(needsEntryCheck ? "/api/status?check=1" : "/api/status", {
+    const response = await fetch("/api/status", {
       cache: "no-store"
     });
 
     if (!response.ok) throw new Error("Status unavailable");
 
-    let data = await response.json();
-    if (needsEntryCheck) {
-      liveStatus = data;
-      needsEntryCheck = false;
-    } else if (liveStatus) {
-      const liveTime = Date.parse(liveStatus.updatedAt);
-      const savedTime = Date.parse(data.updatedAt);
-      if (Date.now() - liveTime <= ${STATUS_STALE_MS} &&
-          (!Number.isFinite(savedTime) || savedTime <= liveTime)) {
-        data = {
-          ...liveStatus,
-          history: data.history,
-          historyUnavailable: false,
-          historyFromCache: data.source === "cache-fallback"
-        };
-      } else {
-        liveStatus = null;
-      }
-    }
+    const data = await response.json();
     render(data);
     hasLoadedStatus = true;
   } catch (error) {
@@ -1077,12 +618,10 @@ async function loadStatus() {
       "<h2 class='down'>No se pudo actualizar el estado</h2>" +
       "<p>Comprueba tu conexión e inténtalo de nuevo.</p>";
     document.querySelector("#overview").textContent = hasLoadedStatus
-      ? "No se pudo actualizar · Mostrando la última lectura disponible"
+      ? "No se pudo actualizar · Los datos anteriores ya no son fiables"
       : "No hay datos de estado disponibles en este momento";
-    if (!hasLoadedStatus) servicesContainer.replaceChildren();
-    document.querySelector("#footerTime").textContent = hasLoadedStatus
-      ? "La última actualización correcta se muestra en los datos existentes."
-      : "Se volverá a intentar automáticamente.";
+    servicesContainer.replaceChildren();
+    document.querySelector("#footerTime").textContent = "Se volverá a intentar automáticamente.";
   } finally {
     isLoading = false;
   }
@@ -1102,37 +641,45 @@ const IMAGE_ORIGINS = [...new Set(
 
 export default {
   async fetch(request, env, ctx) {
-    const url = new URL(request.url);
+    const metrics = metricsFor("http");
+    const started = Date.now();
+    try {
+      const url = new URL(request.url);
 
-    if (url.pathname === "/api/status") {
-      try {
-        return jsonResponse(url.searchParams.get("check") === "1"
-          ? await checkStatusForVisitor(request, env, ctx)
-          : await getCachedStatus(request, env, ctx));
-      } catch (error) {
-        return jsonResponse({
-          ...buildStatusResponse(null),
-          error: "Unable to retrieve service status"
-        }, 503);
-      }
-    }
-
-    if (url.pathname === "/") {
-      return new Response(HTML, {
-        headers: {
-          "Content-Type": "text/html; charset=UTF-8",
-          "Cache-Control": "no-store",
-          "Content-Security-Policy": `default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:${IMAGE_ORIGINS.map(origin => ` ${origin}`).join("")}; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`,
-          "Cross-Origin-Opener-Policy": "same-origin",
-          ...SECURITY_HEADERS
+      if (url.pathname === "/api/status" || url.pathname === "/api/health") {
+        try {
+          const fresh = url.pathname === "/api/health";
+          const data = await readStatus(request, env, CONFIG, metrics, fresh);
+          return jsonResponse(data, fresh && !data.healthy ? 503 : 200);
+        } catch (error) {
+          metrics.errors++;
+          log("error", "status_read_failed", { message: String(error.message) });
+          return jsonResponse({
+            ...(url.pathname === "/api/status" ? statusResponse(CONFIG) : { healthy: false }),
+            error: "Unable to retrieve service status"
+          }, 503);
         }
-      });
-    }
+      }
 
-    return new Response("Not Found", { status: 404 });
+      if (url.pathname === "/") {
+        return new Response(HTML, {
+          headers: {
+            "Content-Type": "text/html; charset=UTF-8",
+            "Cache-Control": "no-store",
+            "Content-Security-Policy": `default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:${IMAGE_ORIGINS.map(origin => ` ${origin}`).join("")}; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`,
+            "Cross-Origin-Opener-Policy": "same-origin",
+            ...SECURITY_HEADERS
+          }
+        });
+      }
+
+      return new Response("Not Found", { status: 404 });
+    } finally {
+      log("log", "request_metrics", { ...metrics, wallMs: Date.now() - started });
+    }
   },
 
   async scheduled(controller, env, ctx) {
-    ctx.waitUntil(refreshStatus(env));
+    ctx.waitUntil(runMonitoring(CONFIG, env, controller));
   }
 };

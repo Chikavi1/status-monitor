@@ -16,7 +16,7 @@
     "status-page",
     "monitoring",
     "uptime",
-    "kv",
+    "d1",
     "observability"
   ],
   "author": "Parroteer",

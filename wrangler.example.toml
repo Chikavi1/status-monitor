@@ -3,12 +3,13 @@ main = "src/index.js"
 compatibility_date = "2026-12-21"
 compatibility_flags = ["global_fetch_strictly_public"]
 
-[[kv_namespaces]]
-binding = "STATUS_KV"
-id = "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"
+[[d1_databases]]
+binding = "STATUS_DB"
+database_name = "status-monitor"
+database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
 
 [triggers]
-crons = ["*/5 * * * *"]
+crons = ["* * * * *"]
 
 [observability]
 enabled = true

@@ -30,3 +30,6 @@ Thumbs.db
 
 # Serena and local data
 .serena/
+
+# Installation-specific KV import, exports, backups and rollback tools
+/.local-migration/

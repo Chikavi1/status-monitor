@@ -17,19 +17,30 @@ const config = {
   monitoring: {
     timeoutMs: 5000,
     refreshMs: 30000,
-    liveCheckOnEntry: true
+    concurrency: 4,
+    maxHealthRequests: 32,
+    confirmationDelayMs: 10000,
+    failureThreshold: 2,
+    recoveryThreshold: 2
   },
   notifications: {
     enabled: false,
     url: "",
-    message: "ALERTA: {{monitor.name}} cambio de {{previousStatus}} a {{monitor.status}}. URL: {{monitor.url}}"
+    timeZone: "UTC",
+    message: "[{{monitor.state}}] {{monitor.name}}: {{previousStatus}} -> {{monitor.status}}\nComprobado: {{monitor.lastChecked}}\nIncidente: {{incident.startedAt}} | Duracion observada: {{incident.durationSeconds}} s\nEvento: {{event.id}}",
+    actions: [
+      { label: "Ver estado", url: "https://status.example.com/" }
+    ]
   },
   monitors: [
     {
       id: "api",
       name: "Example API",
       description: "Replace this with your service",
-      url: "https://example.com/health"
+      url: "https://example.com/health",
+      criticality: "critical",
+      intervalSeconds: 60,
+      expectedStatuses: [200]
     }
   ]
 };

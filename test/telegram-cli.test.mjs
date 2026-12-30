@@ -5,12 +5,14 @@ import test from "node:test";
 const scriptUrl = new URL("../scripts/telegram-smoke.js", import.meta.url).href;
 const configUrl = new URL("../src/config.js", import.meta.url).href;
 
-function runCli({ status = 200, args = [], token = "test-secret", networkFailure = false, responseBody = null } = {}) {
+function runCli({ status = 200, args = [], token = "test-secret", networkFailure = false,
+  responseBody = null, actions } = {}) {
   return spawnSync(process.execPath, ["--input-type=module", "--eval", `
     const { default: config } = await import(${JSON.stringify(configUrl)});
     config.notifications = {
       enabled: true, url: "https://notify.example/telegram", message: "{{monitor.name}}"
     };
+    config.notifications.actions = ${JSON.stringify(actions)};
     process.argv = ["node", "telegram-smoke.js", ...${JSON.stringify(args)}];
     globalThis.fetch = async (url, options) => {
       if (${networkFailure}) throw new Error("private network details");
@@ -36,6 +38,16 @@ test("Telegram CLI accepts messages with or without the pnpm separator", () => {
     assert.match(result.stdout, /aceptado \(HTTP 200\)/);
     assert.equal(result.stderr, "");
   }
+});
+
+test("Telegram CLI sends the configured buttons with the message", () => {
+  const actions = [
+    { label: "Ver alerta", url: "https://example.com/alerts/123" },
+    { label: "Runbook", url: "https://example.com/runbook" }
+  ];
+  const result = runCli({ args: ["Revisa la alerta"], actions });
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(JSON.parse(result.stdout.split("\n")[0]), { message: "Revisa la alerta", actions });
 });
 
 test("Telegram CLI reports a 403 without a stack trace or secrets", () => {
